@@ -1,0 +1,23 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Sensitive files & secrets
+.session_secret
+.env
+
+# Logs
+*.log
+
+# Generated export files (Excel, CSV, dsb)
+exports/*.xlsx
+exports/*.csv
+*.xlsx
+
+# OS & Editor temp files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
