@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en" data-theme="{{ theme|default('light') }}">
+<head>
+<meta charset="utf-8">
+<title>Instrument DS 215-MOV</title>
+<style>
+@page { size: A4 portrait; margin: 10mm; }
+{% include "base.css" %}
+{{ overlay_css|safe }}
+.ds-header { margin-bottom: 6px; }
+.doc-title { font-weight: 700; font-size: 9pt; text-align: center; margin-bottom: 2px; }
+.doc-meta { font-size: 7pt; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.ds-tag { font-weight: 700; font-size: 8pt; text-align: center; margin-bottom: 4px; }
+.ds-section { font-weight: 700; font-size: 7pt; background: #eef2f6; padding: 2px 4px; margin-top: 6px; border: 1px solid #c8d2de; }
+html[data-theme="dark"] .ds-section { background: #263342; border-color: #43546a; color: #dbe4ee; }
+.ds-grid { width: 100%; border-collapse: collapse; font-size: 6.5pt; table-layout: fixed; margin-bottom: 2px; }
+.ds-grid td { border: 1px solid #c8d2de; padding: 1.5px 3px; vertical-align: top; }
+html[data-theme="dark"] .ds-grid td { border-color: #43546a; }
+.ds-grid .lbl { width: 18%; font-weight: 600; background: #f7f9fc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-theme="dark"] .ds-grid .lbl { background: #1b2530; color: #aebdcc; }
+.ds-grid .val { width: 32%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.page-footer { margin-top: 8px; font-size: 6pt; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.ds-logos { display: flex; gap: 8px; align-items: center; margin-bottom: 2px; }
+.ds-logos img { max-height: 22px; max-width: 110px; object-fit: contain; }
+.ds-client { font-size: 6.5pt; color: #555; }
+html[data-theme="dark"] .ds-client { color: #aebdcc; }
+html[data-theme="dark"] .page-footer { color: var(--rp-muted); }
+</style>
+</head>
+<body>
+{% set r = rows[0] if rows else {} %}
+{% set dsdoc = r.get('DOC_NO') or 'UCR-215-XXX-DS-XXX-XXXX' %}
+<div class="ds-header">
+  {% set hf = ov.get('header_footer') or {} %}
+  {% set lg = ov.get('logos') or {} %}
+  {% set revpos = hf.get('revision_in') or 'both' %}
+  {% if lg.client or lg.contractor or lg.symbol or ov.get('client') %}
+  <div class="ds-logos">
+    {% if lg.client %}<img src="{{ lg.client }}" alt="Client">{% endif %}
+    {% if lg.contractor %}<img src="{{ lg.contractor }}" alt="Contractor">{% endif %}
+    {% if lg.symbol %}<img src="{{ lg.symbol }}" alt="Symbol">{% endif %}
+    {% if ov.get('client') %}<span class="ds-client">{{ ov.client }}</span>{% endif %}
+  </div>
+  {% endif %}
+  <div class="doc-title">INSTRUMENT DATASHEET</div>
+  <div class="doc-meta">
+    <span>UNIT : {{ unit_label }}</span>
+    {% if revpos in ('header','both') %}<span>REV. : {{ rev }}</span>{% endif %}
+    <span>DOC. NO. : {{ dsdoc }}</span>
+    {% for k in hf.get('header_cols') or [] %}<span>{{ k }} : {{ r.get(k)|norm }}</span>{% endfor %}
+  </div>
+  <div class="ds-tag">{{ r.get('TAG')|norm }}</div>
+</div>
+
+{% set sections = {} %}
+{% for row in ov.ds_rows %}
+  {% if row.section not in sections %}{% set _ = sections.update({row.section: []}) %}{% endif %}
+  {% set _ = sections[row.section].append(row) %}
+{% endfor %}
+
+{% for sec, rows_in_sec in sections.items() %}
+  <div class="ds-section">{{ sec }}</div>
+  <table class="ds-grid">
+    {% for row in rows_in_sec %}
+    <tr>
+      <td class="lbl" style="width: 5%;">{{ row.no if row.no != '' else '' }}</td>
+      <td class="lbl" style="width: 20%;">{{ row.label1 }}</td>
+      <td class="val" style="width: 25%;">{{ r.get(row.field1) if row.field1 else '' }}</td>
+      <td class="lbl" style="width: 20%;">{{ row.label2 }}</td>
+      <td class="val" style="width: 30%;">{{ r.get(row.field2) if row.field2 else '' }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+{% endfor %}
+
+<div class="page-footer">
+  {% set hf = ov.get('header_footer') or {} %}
+  {% set revpos = hf.get('revision_in') or 'both' %}
+  <span>BP Internal – General</span>
+  <span>Datasheet · {{ r.get('TAG')|norm }}</span>
+  {% if revpos in ('footer','both') %}<span>Rev : {{ rev }}</span>{% endif %}
+  <span>{{ r.get('SPEC_NOTE')|norm }}</span>
+  {% for k in hf.get('footer_cols') or [] %}<span>{{ k }} : {{ r.get(k)|norm }}</span>{% endfor %}
+</div>
+</body>
+</html>

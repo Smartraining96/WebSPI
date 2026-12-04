@@ -1119,7 +1119,7 @@ def _overlay_validate(cfg):
         lg = cfg["logos"]
         if not isinstance(lg, dict):
             return "logos harus object"
-        for k in ("client", "contractor"):
+        for k in ("client", "contractor", "symbol"):
             v = lg.get(k) or ""
             if not isinstance(v, str):
                 return f"logos.{k} harus teks"
@@ -1128,6 +1128,16 @@ def _overlay_validate(cfg):
             if v and not (v.startswith("data:image/") or v.startswith("http://")
                           or v.startswith("https://") or v.startswith("/")):
                 return f"logos.{k} harus URL, /path, atau data:image/..."
+    if "client" in cfg:
+        v = cfg["client"] or ""
+        if not isinstance(v, str):
+            return "client harus teks"
+    if "header_footer" in cfg:
+        hf = cfg["header_footer"]
+        if not isinstance(hf, dict):
+            return "header_footer harus object"
+        if "revision_in" in hf and hf["revision_in"] not in ("header", "footer", "both"):
+            return "header_footer.revision_in harus header/footer/both"
     if "grid" in cfg:
         g = cfg["grid"]
         if not isinstance(g, list) or not (1 <= len(g) <= 30):
@@ -7927,7 +7937,7 @@ function toggleTheme(){
   if (isDark) document.documentElement.classList.add('dark-theme');
   else document.documentElement.classList.remove('dark-theme');
   localStorage.setItem('smartai_theme', isDark ? 'dark' : 'light');
-  document.querySelectorAll('.report-host iframe').forEach(reportSyncTheme);
+  document.querySelectorAll('.report-host iframe, .ov-host iframe').forEach(reportSyncTheme);
   updateThemeBtn();
 }
 function updateThemeBtn(){

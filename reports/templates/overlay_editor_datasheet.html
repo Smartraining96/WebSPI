@@ -2,7 +2,7 @@
 <html><head><meta charset="utf-8"><title>Datasheet Overlay — {{ kind }}</title>
 <style>
 html{height:100%;overflow:auto;background:#f5f7fa}
-/* TEMPLATE_VERSION: 20261204-1100 — no PicoCSS, compact default */
+/* TEMPLATE_VERSION: 20261204-1207 — global theme, JSON editor, header/footer */
 body{font:13px system-ui,-apple-system,Segoe UI,Arial;margin:0;height:100%}
 .ov-host{display:flex;flex-direction:column;height:100vh;min-height:0}
 .ov-header{flex:0 0 auto;padding:6px 10px;background:#fff;border-bottom:1px solid #d0d7de;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -50,22 +50,26 @@ body{font:13px system-ui,-apple-system,Segoe UI,Arial;margin:0;height:100%}
 .dark-theme .msg.ok{background:#1a3a1a;color:#7ee787;border-color:#2d8c3e}
 .dark-theme .msg.err{background:#3a1a1a;color:#fda4a1;border-color:#8c2d2d}
 
-/* Compact mode */
-.compact .ov-sidebar{flex-basis:240px}
-.compact .ov-section{padding:4px 6px}
-.compact .section-item{padding:2px 4px;margin-bottom:2px}
-.compact .row-table th,.compact .row-table td{padding:2px 4px}
-.compact .row-table input,.compact .row-table select{padding:2px 4px;font-size:11px}
-.compact .ov-preview-header{padding:4px 6px}
+/* Compact by default (toggle removed) */
+.ov-sidebar{flex-basis:240px}
+.ov-section{padding:4px 6px}
+.section-item{padding:2px 4px;margin-bottom:2px}
+.row-table th,.row-table td{padding:2px 4px}
+.row-table input,.row-table select{padding:2px 4px;font-size:11px}
+.ov-preview-header{padding:4px 6px}
+.hf-panel{display:flex;flex-direction:column;gap:4px}
+.hf-panel label{font-size:11px;color:#656d76;display:block}
+.hf-panel input[type=text],.hf-panel select{width:100%;padding:2px 4px;font:11px inherit;border:1px solid #d0d7de;border-radius:3px;box-sizing:border-box}
+.hf-panel textarea{width:100%;font:11px/1.4 monospace;padding:4px;box-sizing:border-box;border:1px solid #d0d7de;border-radius:3px}
+.dark-theme .hf-panel label{color:#9aa7b4}
+.dark-theme .hf-panel input,.dark-theme .hf-panel select,.dark-theme .hf-panel textarea{background:#1e1e1e;color:#e0e0e0;border-color:#3c3c3c}
 </style>
 </head>
-<body class="compact">
+<body>
 <div class="ov-host">
   <header class="ov-header">
     <h2>Datasheet Overlay Editor — {{ kind }}</h2>
     <div class="spacer"></div>
-    <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:#656d76"><input type="checkbox" id="compactToggle" checked onchange="toggleCompact(this)"> Kompak</label>
-    <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:#656d76"><input type="checkbox" id="darkToggle" onchange="toggleDark(this)"> Gelap</label>
     <button class="btn" onclick="refreshPreview()">Pratinjau</button>
     <button class="btn primary" onclick="saveOverlay()">Simpan Overlay</button>
   </header>
@@ -76,6 +80,18 @@ body{font:13px system-ui,-apple-system,Segoe UI,Arial;margin:0;height:100%}
         <h3>Sections</h3>
         <ul class="section-list" id="sectionList"></ul>
         <button class="btn" onclick="addSection()">+ Tambah Section</button>
+      </div>
+
+      <div class="ov-section hf-panel">
+        <h3>Logo / Symbol / Client assignment</h3>
+        <label>Client assignment<input type="text" id="hfClient" spellcheck="false" placeholder="Nama client di header"></label>
+        <label>Logo client<input type="text" id="logoClient" spellcheck="false" placeholder="URL / data URL / path"></label>
+        <label>Logo contractor<input type="text" id="logoContractor" spellcheck="false" placeholder="URL / data URL / path"></label>
+        <label>Symbol<input type="text" id="logoSymbol" spellcheck="false" placeholder="URL / data URL / path"></label>
+        <h3>Header / Footer management</h3>
+        <label>Revision control di<select id="revisionIn"><option value="both">Header + Footer</option><option value="header">Header</option><option value="footer">Footer</option></select></label>
+        <label>Header columns (field, koma)<input type="text" id="headerCols" spellcheck="false" placeholder="TAG,DOC_NO"></label>
+        <label>Footer columns (field, koma)<input type="text" id="footerCols" spellcheck="false" placeholder="SERVICE"></label>
       </div>
 
       <div class="ov-section" style="flex:1;display:flex;flex-direction:column">
@@ -98,6 +114,14 @@ body{font:13px system-ui,-apple-system,Segoe UI,Arial;margin:0;height:100%}
         </div>
         <button class="btn" onclick="addRow()">+ Tambah Baris</button>
       </div>
+
+      <details class="ov-section"><summary>JSON editor</summary>
+        <form method="post" id="jsonForm"><input type="hidden" name="raw" value="1">
+          <textarea name="cfg" id="cfg" rows="12" spellcheck="false">{{ cfg }}</textarea><br>
+          <button class="btn" type="submit">Simpan JSON apa adanya</button>
+          <button class="btn" type="button" onclick="loadJSON()">Muat JSON ke form</button>
+        </form>
+      </details>
     </aside>
 
     <main class="ov-main">
@@ -126,6 +150,8 @@ let currentSection = null;
 
 // Initialize
 document.addEventListener('DOMContentLoaded', () => {
+  applyTheme();
+  initHF();
   renderSectionList();
   loadFieldsDropdown();
   loadPreviewTags();
@@ -261,7 +287,8 @@ function loadPreviewTags() {
 function refreshPreview() {
   const tag = (document.getElementById('previewTag').value || '').trim();
   const scope = tag ? {filters:[{f:"tag",op:"eq",v:[tag]}],mode:"all"} : {filters:[],mode:"all"};
-  const q = '?f=' + encodeURIComponent(JSON.stringify(scope)) + '&raw=1';
+  readHF();
+  const q = '?f=' + encodeURIComponent(JSON.stringify(scope)) + '&raw=1&theme=' + getTheme();
   const url = `/report/${KIND}` + q;
   let form = document.getElementById('pvForm');
   if (!form) {
@@ -278,6 +305,7 @@ function refreshPreview() {
 }
 
 function saveOverlay() {
+  readHF();
   const form = new FormData();
   form.append('cfg', JSON.stringify(cfg, null, 2));
   form.append('raw', '1');
@@ -289,22 +317,45 @@ function saveOverlay() {
     .catch(e => alert('Error: ' + e));
 }
 
-function toggleCompact(cb) {
-  document.body.classList.toggle('compact', cb.checked);
-  localStorage.setItem('ds_compact', cb.checked);
+/* Global theme: same key as app shell (smartai_theme), applied to every overlay editor. */
+function getTheme(){try{return localStorage.getItem('smartai_theme')==='dark'?'dark':'light';}catch(e){return 'light';}}
+function applyTheme(){
+  var dark=getTheme()==='dark';
+  document.documentElement.classList.toggle('dark-theme',dark);
+  document.body.classList.toggle('dark-theme',dark);
 }
-function toggleDark(cb) {
-  document.body.classList.toggle('dark-theme', cb.checked);
-  localStorage.setItem('ds_dark', cb.checked);
+try{window.addEventListener('storage',function(e){if(e.key==='smartai_theme'){applyTheme();refreshPreview();}});}catch(e){}
+
+function initHF(){
+  var h=cfg.header_footer||{},L=cfg.logos||{};
+  document.getElementById('hfClient').value=cfg.client||'';
+  document.getElementById('logoClient').value=L.client||'';
+  document.getElementById('logoContractor').value=L.contractor||'';
+  document.getElementById('logoSymbol').value=L.symbol||'';
+  document.getElementById('revisionIn').value=h.revision_in||'both';
+  document.getElementById('headerCols').value=(h.header_cols||[]).join(',');
+  document.getElementById('footerCols').value=(h.footer_cols||[]).join(',');
 }
-(function(){
+function readHF(){
+  var split=function(v){return v.split(',').map(function(s){return s.trim();}).filter(Boolean);};
+  cfg.client=document.getElementById('hfClient').value.trim();
+  cfg.logos={
+    client:document.getElementById('logoClient').value.trim(),
+    contractor:document.getElementById('logoContractor').value.trim(),
+    symbol:document.getElementById('logoSymbol').value.trim()
+  };
+  cfg.header_footer={
+    revision_in:document.getElementById('revisionIn').value,
+    header_cols:split(document.getElementById('headerCols').value),
+    footer_cols:split(document.getElementById('footerCols').value)
+  };
+}
+function loadJSON(){
   try{
-    var c=localStorage.getItem('ds_compact');
-    if(c!==null){document.body.classList.toggle('compact',c==='true');document.getElementById('compactToggle').checked=(c==='true');}
-    var d=localStorage.getItem('ds_dark');
-    if(d==='true'){document.body.classList.add('dark-theme');document.getElementById('darkToggle').checked=true;}
-  }catch(e){}
-})();
+    cfg=JSON.parse(document.getElementById('cfg').value);
+    currentSection=null;initHF();renderSectionList();refreshPreview();
+  }catch(e){alert('JSON invalid: '+e);}
+}
 
 function escapeHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
