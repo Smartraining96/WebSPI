@@ -1,0 +1,308 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Datasheet Overlay — {{ kind }}</title>
+<style>
+html{height:100%;overflow:auto;background:#f5f7fa}
+/* TEMPLATE_VERSION: 20261204-0855 */
+body{font:13px system-ui,-apple-system,Segoe UI,Arial;margin:0;height:100%}
+.ov-host{display:flex;flex-direction:column;height:100vh;min-height:0}
+.ov-header{flex:0 0 auto;padding:6px 10px;background:#fff;border-bottom:1px solid #d0d7de;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ov-header h2{margin:0;font-size:14px;color:#24292f}
+.ov-header .spacer{flex:1}
+.btn{padding:4px 10px;border:1px solid #d0d7de;border-radius:5px;background:#fff;cursor:pointer;font:12px inherit}
+.btn.primary{background:#0969da;color:#fff;border-color:#0969da}
+.btn:hover:not(:disabled){background:#f3f4f6}.btn.primary:hover:not(:disabled){background:#0860ca}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.ov-body{flex:1 1 auto;display:flex;min-height:0;overflow:hidden}
+.ov-sidebar{flex:0 0 300px;background:#fff;border-right:1px solid #d0d7de;overflow:auto;display:flex;flex-direction:column}
+.ov-main{flex:1 1 auto;display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.ov-section{padding:8px 10px;border-bottom:1px solid #d0d7de}
+.ov-section h3{margin:0 0 6px;font-size:11px;color:#656d76;text-transform:uppercase}
+.section-list{list-style:none;margin:0;padding:0}
+.section-item{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;background:#f6f8fa;cursor:pointer;margin-bottom:3px;user-select:none}
+.section-item.active{background:#dbeafe;border-color:#93c5fd}
+.section-item input{width:36px;padding:2px 4px;font:11px inherit;border:1px solid #d0d7de;border-radius:3px}
+.section-item .btn.small{padding:1px 6px;font-size:10px}
+.ov-rows{flex:1;overflow:auto;padding:8px 10px}
+.row-table{width:100%;border-collapse:collapse;font-size:12px}
+.row-table th{text-align:left;padding:4px 6px;background:#f6f8fa;border-bottom:1px solid #d0d7de;position:sticky;top:0;z-index:1;font-weight:600}
+.row-table td{padding:4px 6px;border-bottom:1px solid #e1e4e8;vertical-align:top}
+.row-table input,.row-table select{width:100%;padding:3px 5px;font:12px inherit;border:1px solid #d0d7de;border-radius:3px;box-sizing:border-box}
+.row-table .no-col{width:40px}
+.row-table .label-col{width:120px}
+.row-table .field-col{width:130px}
+.row-table .extra-col{width:90px}
+.row-table .actions{width:32px;text-align:center}
+.ov-preview{flex:1;display:flex;flex-direction:column;background:#fff;min-width:0}
+.ov-preview-header{flex:0 0 auto;padding:6px 10px;background:#f6f8fa;border-bottom:1px solid #d0d7de;display:flex;gap:6px;align-items:center}
+.ov-preview iframe{flex:1;border:0;background:#fff;min-height:0}
+.ov-footer{flex:0 0 auto;padding:6px 10px;background:#f6f8fa;border-top:1px solid #d0d7de;display:flex;gap:6px;justify-content:flex-end}
+.msg{padding:6px 10px;border-radius:5px;font-size:12px}
+.msg.ok{background:#dafbe1;color:#1a7f37;border:1px solid #7ee787}
+.msg.err{background:#ffebe9;color:#bc4c47;border:1px solid #fda4a1}
+
+/* Dark theme - lighter, less harsh */
+.dark-theme{background:#1e1e1e;color:#e0e0e0}
+.dark-theme .ov-header,.dark-theme .ov-sidebar,.dark-theme .ov-preview{background:#252526;border-color:#3c3c3c}
+.dark-theme .ov-section,.dark-theme .section-item,.dark-theme .row-table th{background:#2d2d2d;border-color:#3c3c3c}
+.dark-theme .row-table td{border-color:#3c3c3c}
+.dark-theme .row-table input,.dark-theme .row-table select{background:#1e1e1e;color:#e0e0e0;border-color:#3c3c3c}
+.dark-theme .ov-preview-header,.dark-theme .ov-footer{background:#252526;border-color:#3c3c3c}
+.dark-theme .msg.ok{background:#1a3a1a;color:#7ee787;border-color:#2d8c3e}
+.dark-theme .msg.err{background:#3a1a1a;color:#fda4a1;border-color:#8c2d2d}
+
+/* Compact mode */
+.compact .ov-sidebar{flex-basis:240px}
+.compact .ov-section{padding:4px 6px}
+.compact .section-item{padding:2px 4px;margin-bottom:2px}
+.compact .row-table th,.compact .row-table td{padding:2px 4px}
+.compact .row-table input,.compact .row-table select{padding:2px 4px;font-size:11px}
+.compact .ov-preview-header{padding:4px 6px}
+</style>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+</head>
+<body class="{{ 'dark-theme' if request.cookies.get('theme') == 'dark' else '' }}">
+<div class="ov-host">
+  <header class="ov-header">
+    <h2>Datasheet Overlay Editor — {{ kind }}</h2>
+    <div class="spacer"></div>
+    <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:#656d76"><input type="checkbox" id="compactToggle" onchange="toggleCompact(this)"> Kompak</label>
+    <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:#656d76"><input type="checkbox" id="darkToggle" onchange="toggleDark(this)"> Gelap</label>
+    <button class="btn" onclick="refreshPreview()">Pratinjau</button>
+    <button class="btn primary" onclick="saveOverlay()">Simpan Overlay</button>
+  </header>
+
+  <div class="ov-body">
+    <aside class="ov-sidebar">
+      <div class="ov-section">
+        <h3>Sections</h3>
+        <ul class="section-list" id="sectionList"></ul>
+        <button class="btn" onclick="addSection()">+ Tambah Section</button>
+      </div>
+
+      <div class="ov-section" style="flex:1;display:flex;flex-direction:column">
+        <h3>Rows — <span id="currentSectionName">(pilih section)</span></h3>
+        <div class="ov-rows">
+          <table class="row-table" id="rowTable">
+            <thead>
+              <tr>
+                <th class="no-col">No</th>
+                <th class="label-col">Label 1</th>
+                <th class="field-col">Field 1</th>
+                <th class="label-col">Label 2</th>
+                <th class="field-col">Field 2</th>
+                <th class="extra-col">Extra</th>
+                <th class="actions"></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <button class="btn" onclick="addRow()">+ Tambah Baris</button>
+      </div>
+    </aside>
+
+    <main class="ov-main">
+      <div class="ov-preview-header">
+        <span>Pratinjau Datasheet</span>
+        <input id="previewTag" type="text" placeholder="Tag (cth: 2500-PT-0001)" style="flex:1;max-width:220px;padding:4px 8px;font:inherit;border:1px solid #d0d7de;border-radius:4px">
+        <button class="btn" onclick="refreshPreview()">Refresh</button>
+      </div>
+      <iframe id="previewFrame" name="previewFrame" title="Datasheet Preview"></iframe>
+    </main>
+  </div>
+
+  <footer class="ov-footer">
+    {% if msg %}<span class="msg {{ cls }}">{{ msg }}</span>{% endif %}
+  </footer>
+</div>
+
+<script>
+const KIND = "{{ kind }}";
+const SEED = {{ seed | safe }};
+const FIELDS = {{ fields_json | safe }};
+const SECTIONS_ORDER = {{ sections_order | safe }};
+
+let cfg = JSON.parse(JSON.stringify(SEED));  // SEED already object; clone so edits don't mutate the literal
+let currentSection = null;
+
+// Initialize
+document.addEventListener('DOMContentLoaded', () => {
+  renderSectionList();
+  loadFieldsDropdown();
+  loadPreviewTags();
+});
+
+function renderSectionList() {
+  const list = document.getElementById('sectionList');
+  list.innerHTML = '';
+  const sections = cfg.ds_rows ? [...new Set(cfg.ds_rows.map(r => r.section))] : [];
+  sections.forEach((sec, idx) => {
+    const li = document.createElement('li');
+    li.className = 'section-item';
+    li.draggable = true;
+    li.dataset.section = sec;
+    li.innerHTML = `
+      <span>${escapeHtml(sec)}</span>
+      <input type="number" value="${idx}" min="0" max="${sections.length-1}" onchange="reorderSection('${escapeHtml(sec)}', this.value)">
+      <button class="btn small" onclick="deleteSection('${escapeHtml(sec)}')">Hapus</button>
+    `;
+    li.addEventListener('click', (e) => {
+      if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'BUTTON') selectSection(sec);
+    });
+    list.appendChild(li);
+  });
+  if (sections.length && !currentSection) selectSection(sections[0]);
+}
+
+function selectSection(sec) {
+  currentSection = sec;
+  document.getElementById('currentSectionName').textContent = sec;
+  document.querySelectorAll('.section-item').forEach(li => {
+    li.classList.toggle('active', li.dataset.section === sec);
+  });
+  renderRows();
+}
+
+function renderRows() {
+  const tbody = document.querySelector('#rowTable tbody');
+  tbody.innerHTML = '';
+  if (!currentSection || !cfg.ds_rows) return;
+  // Global index: update/delete must hit the exact ds_rows element, not a
+  // re-filtered array (filter indices desync when sections are interleaved).
+  cfg.ds_rows.forEach((row, gi) => {
+    if (row.section !== currentSection) return;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><input type="text" class="no-col" value="${escapeHtml(row.no || '')}" onchange="updateRow(${gi}, 'no', this.value)"></td>
+      <td><input type="text" class="label-col" value="${escapeHtml(row.label1 || '')}" onchange="updateRow(${gi}, 'label1', this.value)"></td>
+      <td><select class="field-col" onchange="updateRow(${gi}, 'field1', this.value)">${buildFieldOptions(row.field1)}</select></td>
+      <td><input type="text" class="label-col" value="${escapeHtml(row.label2 || '')}" onchange="updateRow(${gi}, 'label2', this.value)"></td>
+      <td><select class="field-col" onchange="updateRow(${gi}, 'field2', this.value)">${buildFieldOptions(row.field2)}</select></td>
+      <td><select class="extra-col" onchange="updateRow(${gi}, 'extra', this.value)">${buildFieldOptions(row.extra)}</select></td>
+      <td><button class="btn small" onclick="deleteRow(${gi})">✕</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+function buildFieldOptions(selected) {
+  let opts = '<option value="">--</option>';
+  FIELDS.forEach(f => {
+    opts += `<option value="${escapeHtml(f)}" ${f === selected ? 'selected' : ''}>${escapeHtml(f)}</option>`;
+  });
+  return opts;
+}
+
+function loadFieldsDropdown() {
+  // FIELDS already passed from server (sql_report column aliases)
+}
+
+function addSection() {
+  const name = prompt('Nama section baru:');
+  if (!name) return;
+  if (!cfg.ds_rows) cfg.ds_rows = [];
+  cfg.ds_rows.push({section: name, no: '', label1: '', label2: '', field1: '', field2: '', extra: ''});
+  renderSectionList();
+  selectSection(name);
+  refreshPreview();
+}
+
+function deleteSection(sec) {
+  if (!confirm(`Hapus section "${sec}" dan semua barisnya?`)) return;
+  cfg.ds_rows = cfg.ds_rows.filter(r => r.section !== sec);
+  if (currentSection === sec) currentSection = null;
+  renderSectionList();
+  refreshPreview();
+}
+
+function reorderSection(sec, newIdx) {
+  const sections = [...new Set(cfg.ds_rows.map(r => r.section))];
+  const oldIdx = sections.indexOf(sec);
+  if (oldIdx === newIdx) return;
+  sections.splice(oldIdx, 1);
+  sections.splice(newIdx, 0, sec);
+  // Rebuild ds_rows in new section order
+  const newRows = [];
+  sections.forEach(s => {
+    cfg.ds_rows.filter(r => r.section === s).forEach(r => newRows.push(r));
+  });
+  cfg.ds_rows = newRows;
+  renderSectionList();
+  selectSection(sec);
+  refreshPreview();
+}
+
+function addRow() {
+  if (!currentSection) return alert('Pilih section dulu');
+  cfg.ds_rows.push({section: currentSection, no: '', label1: '', label2: '', field1: '', field2: '', extra: ''});
+  renderRows();
+  refreshPreview();
+}
+
+function updateRow(gi, key, val) {
+  if (!cfg.ds_rows || !cfg.ds_rows[gi]) return;
+  cfg.ds_rows[gi][key] = val;
+  refreshPreview();
+}
+
+function deleteRow(gi) {
+  if (!cfg.ds_rows || !cfg.ds_rows[gi]) return;
+  if (!confirm('Hapus baris ini?')) return;
+  cfg.ds_rows.splice(gi, 1);
+  renderRows();
+  refreshPreview();
+}
+
+function loadPreviewTags() {
+  // Could fetch from API, for now use common tags
+  const select = document.getElementById('previewTag');
+  // Add some common tags from scope or user can type
+}
+
+function refreshPreview() {
+  const tag = (document.getElementById('previewTag').value || '').trim();
+  const scope = tag ? {filters:[{f:"tag",op:"eq",v:[tag]}],mode:"all"} : {filters:[],mode:"all"};
+  const q = '?f=' + encodeURIComponent(JSON.stringify(scope)) + '&raw=1';
+  const url = `/report/${KIND}` + q;
+  let form = document.getElementById('pvForm');
+  if (!form) {
+    form = document.createElement('form');
+    form.id = 'pvForm'; form.method = 'post'; form.target = 'previewFrame';
+    form.style.display = 'none'; document.body.appendChild(form);
+  }
+  form.action = url;
+  form.innerHTML = '';
+  const input = document.createElement('input');
+  input.type = 'hidden'; input.name = 'preview'; input.value = JSON.stringify(cfg);
+  form.appendChild(input);
+  form.submit();
+}
+
+function saveOverlay() {
+  const form = new FormData();
+  form.append('cfg', JSON.stringify(cfg, null, 2));
+  form.append('raw', '1');
+  fetch(`/report/overlay/${KIND}`, {method: 'POST', body: form})
+    .then(r => {
+      if (r.redirected) window.location.href = r.url;
+      else r.text().then(t => alert(t));
+    })
+    .catch(e => alert('Error: ' + e));
+}
+
+function toggleCompact(cb) {
+  document.body.classList.toggle('compact', cb.checked);
+  localStorage.setItem('ds_compact', cb.checked);
+}
+function toggleDark(cb) {
+  document.body.classList.toggle('dark-theme', cb.checked);
+  localStorage.setItem('ds_dark', cb.checked);
+}
+(function(){try{var c=localStorage.getItem('ds_compact');if(c==='true'){document.body.classList.add('compact');document.getElementById('compactToggle').checked=true;}var d=localStorage.getItem('ds_dark');if(d==='true'){document.body.classList.add('dark-theme');document.getElementById('darkToggle').checked=true;}}catch(e){}})();
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+</script>
+</body>
+</html>

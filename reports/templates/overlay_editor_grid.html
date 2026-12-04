@@ -1,0 +1,180 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Report Template Overlay — {{ kind }}</title>
+<style>
+html{height:100%;overflow-y:auto;background:#f5f7fa}
+body{font:13px Arial;margin:0;padding:10px 12px 18px;min-height:100%;box-sizing:border-box;background:#f5f7fa;color:#222}
+h3{margin:0 0 8px}button{padding:6px 12px;font-size:13px;cursor:pointer;margin:2px}
+.msg{padding:8px;margin:8px 0}.ok{background:#e7f7ec}.err{background:#fdeaea}
+small{color:#555}details{background:#fff;border:1px solid #ccd;padding:10px 14px;margin:10px 0}summary{cursor:pointer;font-weight:bold}
+table{border-collapse:collapse;margin:8px 0;font-size:12px}td,th{border:1px solid #ccd;padding:3px 5px;vertical-align:top}
+th{background:#eef2f7;text-align:left}code{background:#eef2f7;padding:1px 4px;font:12px monospace}
+.slots{font:12px/1.7 monospace;word-break:break-word}
+#gridWrap{overflow-x:auto;overflow-y:hidden;max-width:100%;box-sizing:border-box;background:#fff;border:1px solid #ccd;padding:8px}
+#grid{width:max-content;min-width:100%}
+#grid td input[type=text]{width:92px;font:11px monospace;padding:2px}
+#grid td input.w{width:52px}#grid td select{font:11px Arial}
+#preview{width:100%;height:430px;max-width:100%;box-sizing:border-box;border:1px solid #ccd;background:#fff;margin-top:8px}
+.bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0}
+textarea{width:100%;font:11px/1.4 monospace;padding:6px;box-sizing:border-box}
+.hint{font-size:12px;color:#555}
+.table-logo td{padding:4px 6px}.table-logo input[type=text]{width:340px;font:11px monospace;padding:3px}
+.table-logo input[type=file]{font:11px Arial;max-width:170px}
+</style></head><body>
+<h3>Report Template Overlay — {{ kind }}</h3>
+<p><small>Edit lewat tabel, lalu <b>Simpan dari form</b>. Pratinjau langsung memakai konfigurasi di form, bukan file tersimpan. JSON tetap tersedia sebagai mode lanjutan.</small></p>
+{% if msg %}<div class="msg {{ cls }}">{{ msg }}</div>{% endif %}
+<div class="bar"><button onclick="addCol()">+ Tambah kolom</button>
+<button onclick="syncAndSave()">Simpan dari form</button>
+<button onclick="refreshPreview()">Refresh pratinjau</button>
+<button onclick="move(-1)">↑ Naik</button><button onclick="move(1)">↓ Turun</button>
+<button onclick="delCol()">Hapus kolom</button>
+<select id="selCol"></select></div>
+<div id="gridWrap"><table id="grid"><thead><tr>
+<th>Kolom</th><th>Width %</th><th>Header 1</th><th>Header 2</th><th>Header 3</th>
+<th>Data 1</th><th>Data 2</th><th>Data 3</th><th>Data rowspan</th><th>Header span</th><th>Data span</th><th>Header colspan</th><th>Data colspan</th><th>V Align</th><th>H Align</th><th>Wrap</th><th>Sembunyi</th>
+</tr></thead><tbody></tbody></table></div>
+<details open><summary>Logo Header 1 — kolom 1 client, kolom 2 contractor</summary>
+<p class="hint">Isi URL, <code>/path</code>, atau pilih file PNG/JPG (disimpan sebagai data URL di overlay JSON). Kosongkan untuk tanpa logo.</p>
+<table class="table-logo"><tr><th>Client logo (kolom 1)</th><th>Contractor logo (kolom 2)</th></tr><tr>
+<td><input id="logoClient" type="text" spellcheck="false" placeholder="https://… atau data:image/png;base64,…"><br><input id="logoClientFile" type="file" accept="image/*" onchange="logoFile(this,'logoClient')"></td>
+<td><input id="logoContractor" type="text" spellcheck="false" placeholder="https://… atau data:image/png;base64,…"><br><input id="logoContractorFile" type="file" accept="image/*" onchange="logoFile(this,'logoContractor')"></td>
+</tr></table></details>
+<iframe id="preview" name="preview" title="Pratinjau"></iframe>
+<details open><summary>SQL report &amp; SQL EDE (terhubung WebSPI)</summary>
+<p class="hint">Kosongkan untuk memakai SQL bawaan generator. Bind report: <code>:unit_num</code>, <code>:w0_0</code>… Bind EDE: <code>:val</code>, <code>:cid</code>. <code>&lt;DOMAIN&gt;</code> diganti schema saat eksekusi.</p>
+<label>SQL Report<br><textarea id="sqlReport" data-sql="report" rows="12" spellcheck="false">{{ sql_report_value|e }}</textarea></label>
+{% for f, s in sql_ede_value.items() %}
+<label>SQL EDE — {{ f }}<br><textarea data-sql-ede="{{ f }}" rows="3" spellcheck="false">{{ s|e }}</textarea></label>
+{% endfor %}
+</details>
+<details><summary>JSON lanjutan + panduan</summary>
+<small>Template HTML/Jinja tidak disunting. File lama disimpan sebagai <code>.overlay.bak.json</code>. Perubahan dipakai render berikutnya tanpa restart.</small>
+<table>
+<tr><th>Key</th><th>Fungsi</th><th>Contoh</th></tr>
+<tr><td><code>line</code></td><td>Tebal garis tepi / dalam / fokus.</td><td><code>"outer":"1pt"</code></td></tr>
+<tr><td><code>font</code></td><td>Font sel / header / titleblock.</td><td><code>"cell":"7pt/1.05 Arial"</code></td></tr>
+<tr><td><code>orient</code></td><td>Arah teks status / calibration.</td><td><code>"status":"vertical"</code></td></tr>
+<tr><td><code>layout</code></td><td>Margin sheet, gap loop, tinggi baris.</td><td><code>"loop_gap":"0.3mm"</code></td></tr>
+<tr><td><code>titleblock_widths</code></td><td>4 angka persen Project/Rev/Doc/Unit.</td><td><code>[52,16,14,18]</code></td></tr>
+<tr><td><code>logos</code></td><td>Logo client &amp; contractor di Header 1 kolom 1/2.</td><td><code>{"client":"/static/client.png","contractor":"data:image/png;base64,..."}</code></td></tr>
+<tr><td><code>fields</code></td><td>Petakan slot → kunci data.</td><td><code>"signal":"io_type"</code></td></tr>
+<tr><td><code>hcs</code> / <code>dcs</code></td><td>Gabung lebih dari 1 kolom (header / data), per 3 subrow.</td><td><code>"dcs":[2,0,1]</code></td></tr>
+<tr><td><code>sql_report</code> / <code>sql_ede</code></td><td>SQL override yang dipakai renderer / EDE WebSPI. Kosong = bawaan generator.</td><td><code>"sql_ede":{"service":"UPDATE ... :val ... :cid"}</code></td></tr>
+<tr><td><code>lookups</code></td><td>Pilihan dropdown per slot.</td><td><code>"signal":["4-20mA"]</code></td></tr>
+<tr><td><code>grid</code></td><td>Struktur kolom: h=data header 3 baris, d=slot data 3 baris, w=lebar %, dspan=1/3, hrs=span header per baris, hidden=sembunyikan.</td><td><code>"hrs":[3,0,0],"hcs":[2,0,1]</code></td></tr>
+</table>
+<p><b>Slot data</b><br><span class="slots">{{ slots|join(', ') }}</span></p>
+<p><b>Slot dropdown</b><br><span class="slots">{{ looks|join(', ') if looks else '—' }}</span></p>
+<p><small>Kolom bisa ditambah/dihapus lewat tabel. Isi <code>Data</code> memakai slot di atas; field yang bisa ditulis ulang (EDE) ditandai biru bertitik di report. Kunci data baru tetap harus ditambahkan di generator dulu.</small></p>
+<form method="post" id="jsonForm"><input type="hidden" name="raw" value="1"><textarea name="cfg" id="cfg" spellcheck="false" style="width:100%;height:38vh;font:12px/1.5 monospace;padding:10px;box-sizing:border-box">{{ cfg }}</textarea><br>
+<button type="submit">Simpan JSON apa adanya</button> <button type="button" onclick="loadJSON()">Muat JSON ke form</button></form>
+</details>
+<script id="seed" type="application/json">{{ seed|safe }}</script>
+<script>
+var CFG=JSON.parse(document.getElementById('seed').textContent);
+var SLOTS={{ slots_json|safe }};
+var SCOPE={{ scope_json|safe }};
+var SELECTED=0;
+function readLogos(){var c=document.getElementById('logoClient'),k=document.getElementById('logoContractor');return {client:(c?c.value:'').trim(),contractor:(k?k.value:'').trim()};}
+function initLogos(){var L=CFG.logos||{};document.getElementById('logoClient').value=L.client||'';document.getElementById('logoContractor').value=L.contractor||'';}
+function logoFile(inp,id){var f=inp.files&&inp.files[0];if(!f)return;if(f.size>512*1024){alert('Logo maks 512 KB');inp.value='';return;}var r=new FileReader();r.onload=function(){document.getElementById(id).value=r.result;refreshPreview();};r.readAsDataURL(f);}
+function val(i,n,d){var x=document.querySelector('[data-i="'+i+'"][data-n="'+n+'"]');return x?x.value:(d||'');}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function renderGrid(){
+  var g=CFG.grid||[], tb=document.querySelector('#grid tbody'), sel=document.getElementById('selCol');
+  tb.innerHTML='';sel.innerHTML='';
+  g.forEach(function(c,i){
+    var tr=document.createElement('tr');
+    var inp=function(n,v,w){return '<input type="text" data-i="'+i+'" data-n="'+n+'" class="'+(w||'')+'" value="'+esc(v)+'">';};
+    var opt=function(n,vals,v){return '<select data-i="'+i+'" data-n="'+n+'">'+vals.map(function(x){return '<option value="'+x+'"'+(x===v?' selected':'')+'>'+x+'</option>';}).join('')+'</select>';};
+    var leftCls=['lc','c-tag','c-parent','c-svc','c-ins','c-pid','c-fac','c-remark'];
+    var effA=c.align||(leftCls.some(function(x){return (c.cls||'').split(' ').indexOf(x)>=0})?'left':'center');
+    var effV=c.valign||'middle';
+    var h=c.h||['','',''],d=c.d||['','',''],hrs=c.hrs||[1,1,1];
+    tr.innerHTML='<td>'+(i+1)+'</td><td>'+inp('w',c.w,'w')+'</td>'+
+      '<td>'+inp('h0',h[0])+'</td><td>'+inp('h1',h[1])+'</td><td>'+inp('h2',h[2])+'</td>'+
+      '<td><input list="slotList" data-i="'+i+'" data-n="d0" value="'+esc(d[0])+'"></td>'+
+      '<td><input list="slotList" data-i="'+i+'" data-n="d1" value="'+esc(d[1])+'"></td>'+
+      '<td><input list="slotList" data-i="'+i+'" data-n="d2" value="'+esc(d[2])+'"></td>'+
+      '<td><select data-i="'+i+'" data-n="dspan"><option value="1"'+(c.dspan===1?' selected':'')+'>1</option>'+
+      '<option value="3"'+(c.dspan===3?' selected':'')+'>3</option></select></td>'+
+      '<td>'+inp('hrs',hrs.join(','),'w')+'</td>'+
+      '<td>'+inp('drs',(c.drs||[1,1,1]).join(','),'w')+'</td>'+
+      '<td>'+inp('hcs',(c.hcs||[1,1,1]).join(','),'w')+'</td>'+
+      '<td>'+inp('dcs',(c.dcs||[1,1,1]).join(','),'w')+'</td>'+
+      '<td>'+opt('valign',['top','middle','bottom'],effV)+'</td>'+
+      '<td>'+opt('align',['left','center','right','justify'],effA)+'</td>'+
+      '<td><input type="checkbox" data-i="'+i+'" data-n="wrap"'+((c.wrap!==undefined?c.wrap:(c.cls||'').indexOf('c-remark')>=0)?' checked':'')+'></td>'+
+      '<td><input type="checkbox" data-i="'+i+'" data-n="hidden"'+(c.hidden?' checked':'')+'></td>';
+    tb.appendChild(tr);
+    var o=document.createElement('option');o.value=i;o.textContent='Kolom '+(i+1);sel.appendChild(o);
+  });
+  if(g.length)sel.value=String(Math.min(SELECTED,g.length-1));
+  var dl=document.getElementById('slotList');
+  if(!dl){dl=document.createElement('datalist');dl.id='slotList';document.body.appendChild(dl);}
+  dl.innerHTML=SLOTS.map(function(x){return '<option value="'+esc(x)+'">';}).join('');
+}
+function readGrid(){
+  var g=CFG.grid||[];
+  g.forEach(function(c,i){
+    c.w=Number(val(i,'w',c.w))||5;
+    c.h=[val(i,'h0',(c.h||[])[0]),val(i,'h1',(c.h||[])[1]),val(i,'h2',(c.h||[])[2])];
+    c.d=[val(i,'d0',(c.d||[])[0]),val(i,'d1',(c.d||[])[1]),val(i,'d2',(c.d||[])[2])];
+    var el=document.querySelector('[data-i="'+i+'"][data-n="dspan"]');c.dspan=Number(el?el.value:1);
+    var hrs=document.querySelector('[data-i="'+i+'"][data-n="hrs"]');
+    c.hrs=String(hrs?hrs.value:'1,1,1').split(',').map(function(x){return Math.max(0,parseInt(x,10)||0);});
+    var drs=document.querySelector('[data-i="'+i+'"][data-n="drs"]');
+    c.drs=String(drs?drs.value:'1,1,1').split(',').map(function(x){return Math.max(0,parseInt(x,10)||0);});
+    var hcs=document.querySelector('[data-i="'+i+'"][data-n="hcs"]');
+    c.hcs=String(hcs?hcs.value:'1,1,1').split(',').map(function(x){return Math.max(1,parseInt(x,10)||1);});
+    var dcs=document.querySelector('[data-i="'+i+'"][data-n="dcs"]');
+    c.dcs=String(dcs?dcs.value:'1,1,1').split(',').map(function(x){return Math.max(1,parseInt(x,10)||1);});
+    var va=document.querySelector('[data-i="'+i+'"][data-n="valign"]');c.valign=va?va.value:'middle';
+    var al=document.querySelector('[data-i="'+i+'"][data-n="align"]');c.align=al?al.value:'left';
+    var wrp=document.querySelector('[data-i="'+i+'"][data-n="wrap"]');c.wrap=!!(wrp&&wrp.checked);
+    var hid=document.querySelector('[data-i="'+i+'"][data-n="hidden"]');c.hidden=!!(hid&&hid.checked);
+  });
+  CFG.columns=g.filter(function(c){return !c.hidden;}).map(function(c){return c.w;});
+  CFG.grid=g;
+}
+function addCol(){
+  readGrid();CFG.grid.push({key:'custom'+(CFG.grid.length+1),w:5,h:['BARU','',''],d:['_kosong','',''],cls:'',dspan:1,hrs:[3,0,0],drs:[3,0,0],hcs:[1,1,1],dcs:[1,1,1],valign:'middle',align:'center',wrap:false,hidden:false});
+  SELECTED=CFG.grid.length-1;renderGrid();refreshPreview();
+}
+function delCol(){
+  readGrid();var i=Number(document.getElementById('selCol').value);
+  if(CFG.grid.length<=1||!confirm('Hapus kolom '+(i+1)+'?'))return;
+  CFG.grid.splice(i,1);SELECTED=Math.max(0,i-1);renderGrid();refreshPreview();
+}
+function move(dir){
+  readGrid();var i=Number(document.getElementById('selCol').value),j=i+dir;
+  if(j<0||j>=CFG.grid.length)return;
+  var a=CFG.grid[i];CFG.grid[i]=CFG.grid[j];CFG.grid[j]=a;SELECTED=j;renderGrid();refreshPreview();
+}
+function refreshPreview(){
+  readGrid();CFG.logos=readLogos();
+  var q='?f='+encodeURIComponent(JSON.stringify(SCOPE||{filters:[],mode:'all'}))+'&raw=1';
+  var form=document.getElementById('pvForm');
+  if(!form){form=document.createElement('form');form.id='pvForm';form.method='post';form.target='preview';form.style.display='none';document.body.appendChild(form);}
+  form.action='/report/{{ kind }}'+q;
+  form.innerHTML='';
+  var input=document.createElement('input');input.type='hidden';input.name='preview';input.value=JSON.stringify(CFG);
+  form.appendChild(input);form.submit();
+}
+function syncAndSave(){
+  readGrid();CFG.logos=readLogos();
+  var sr=document.getElementById('sqlReport');
+  if(sr)CFG.sql_report=sr.value.trim();
+  var em={};document.querySelectorAll('[data-sql-ede]').forEach(function(t){em[t.getAttribute('data-sql-ede')]=t.value.trim();});
+  if(Object.keys(em).length)CFG.sql_ede=em;
+  document.getElementById('cfg').value=JSON.stringify(CFG,null,2);
+  document.getElementById('jsonForm').submit();
+}
+function loadJSON(){
+  try{CFG=JSON.parse(document.getElementById('cfg').value);SELECTED=0;renderGrid();refreshPreview();}
+  catch(e){alert('JSON invalid: '+e);}
+}
+document.getElementById('selCol').addEventListener('change',function(){SELECTED=Number(this.value);});
+document.querySelector('#grid tbody').addEventListener('input',refreshPreview);
+document.querySelector('#grid tbody').addEventListener('change',refreshPreview);
+renderGrid();initLogos();refreshPreview();
+</script></body></html>

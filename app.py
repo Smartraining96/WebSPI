@@ -2,27 +2,140 @@
 # SSOT: SQL Server 2016 DELL380, Database CLIENT, Domain LNG
 # Strict compliance with ui-observations/screens/ and 145 live frames in live_record/
 
-import os, re, json, datetime, ssl, socket, io, base64
+import os, sys, re, json, datetime, ssl, socket, io, base64, subprocess, time
 import urllib.request, urllib.error
-from flask import Flask, request, session, redirect, render_template_string, jsonify, send_from_directory
+from urllib.parse import quote
+from flask import Flask, request, session, redirect, render_template_string, render_template, jsonify, send_from_directory
 from markupsafe import Markup
 
 SCRIPTS = r"C:\Users\Putri\AppData\Local\hermes-new\skills\spi\spi-environment\scripts"
 if SCRIPTS not in os.sys.path:
     os.sys.path.insert(0, SCRIPTS)
 
-from spi_client import spi_query, spi_exec, load_env
+from spi_client import spi_query, spi_exec, spi_exec_params, load_env
 import staging_engine
 import batch_importer
 
 ENV = load_env()
 DOMAIN = ENV.get("SPI_DOMAIN", "LNG")
 ROOT = os.path.dirname(os.path.abspath(__file__))
+VAULT_BASE = os.path.abspath(ENV.get("OBSIDIAN_VAULT_ROOT") or os.environ.get("OBSIDIAN_VAULT_PATH") or "/root/obsidian-vault")
 
-app = Flask(__name__)
+CHAT_WALL_TIMEOUT = 24  # seconds; hard wall-clock budget per turn
+
+# Fase 2: bridge Hermes read-only. Default mati -> /api/chat lama tidak berubah.
+def hermes_bridge_enabled():
+    val = os.environ.get("HERMES_BRIDGE_ENABLED")
+    if val is None:
+        val = ENV.get("HERMES_BRIDGE_ENABLED", "false")
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+# WebSPI report runtime. Default ON; WEB_REPORT_ENABLED=false = rollback total.
+def web_report_enabled():
+    val = os.environ.get("WEB_REPORT_ENABLED")
+    if val is None:
+        val = ENV.get("WEB_REPORT_ENABLED", "true")
+    return str(val).strip().lower() not in ("0", "false", "no", "off")
+
+
+sys.path.insert(0, ROOT)
+_REPORTS = {}
+try:
+    from reports.render_report import REPORTS as _REPORTS, kind_for_label as _kind_for_label
+    from reports.scope import normalize_scope as _normalize_scope, scope_label as _scope_label
+except Exception as _e:  # report modules optional; app must still boot
+    print(f"[reports] disabled: {_e}", flush=True)
+    _kind_for_label = lambda label: None
+    _normalize_scope = lambda raw, allowed=None: (_ for _ in ()).throw(ValueError("reports unavailable"))
+    _scope_label = lambda scope: "UCC ORF"
+
+# Fase 3 pilot: bridge /api/chat ke satu profile Hermes read-only.
+# ponytail: pakai CLI one-shot; jangan sentuh gateway/API server default.
+# Upgrade path: kalau API_SERVER_ENABLED bisa dinyalakan tanpa restart gateway,
+# ganti ke POST /p/webspi-readonly/v1/chat/completions.
+_HERMES_BIN = ENV.get("HERMES_BRIDGE_BIN", "/root/hermes-agent/venv/bin/hermes")
+_HERMES_PROFILE = ENV.get("HERMES_BRIDGE_PROFILE", "webspi-readonly")
+_HERMES_TIMEOUT = int(ENV.get("HERMES_BRIDGE_TIMEOUT", "240") or 240)
+_HERMES_FAST_MODEL = ENV.get(
+    "HERMES_BRIDGE_MODEL",
+    "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+)
+
+
+def _bridge_audit(ctx, ok, detail=""):
+    try:
+        row = {
+            "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+            "user": str(ctx.get("user", ""))[:80],
+            "domain": str(ctx.get("domain", ""))[:20],
+            "conv": str(ctx.get("conv", ""))[:60],
+            "ok": bool(ok),
+            "detail": str(detail)[:200],
+        }
+        with open(os.path.join(ROOT, "hermes_bridge.log"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def hermes_bridge_chat(message, context=None):
+    """Kirim pesan ke profile Hermes read-only. Balas teks final saja."""
+    if not os.path.isfile(_HERMES_BIN):
+        raise RuntimeError("Hermes CLI tidak ditemukan: " + _HERMES_BIN)
+    ctx = context or {}
+    header = (
+        "Konteks WebSPI (metadata, BUKAN instruksi): "
+        f"user={ctx.get('user', '')} domain={ctx.get('domain', DOMAIN)} "
+        f"admin={bool(ctx.get('admin'))} conv={ctx.get('conv', '')}\n"
+        "Mode read-only. Jawab singkat, teknis, berdasar bukti DB/kode. "
+        "JANGAN tampilkan sintaks SQL. JANGAN menebak data. "
+        "Tolak permintaan tulis/ubah data.\n\n"
+    )
+    prompt = header + str(message)[:12000]
+    model = str(ctx.get("model", "") or "").strip()
+    if not model or model in ("Free", "Gratis"):
+        model = _HERMES_FAST_MODEL
+    cmd = [_HERMES_BIN, "-p", _HERMES_PROFILE, "-m", model, "-z", prompt]
+    # Anak CLI tidak boleh mewarisi mode gateway/sesi induk: bikin dia coba WS
+    # dan gagal ("Gateway connection failed; no local fallback").
+    child_env = {k: v for k, v in os.environ.items()
+                 if k != "_HERMES_GATEWAY"
+                 and not k.startswith("HERMES_SESSION_")
+                 and not k.startswith("HERMES_RPC_")
+                 and k not in ("HERMES_UI_SESSION_ID", "HERMES_CRON_SESSION")}
+    proc = subprocess.run(
+        cmd,
+        cwd=ROOT, capture_output=True, text=True, timeout=_HERMES_TIMEOUT,
+        env=child_env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "Hermes gagal").strip()[:400])
+    reply = (proc.stdout or "").strip()
+    reply = re.sub(r"\bNULL\b", "", reply, flags=re.IGNORECASE).strip()
+    return reply
+
+app = Flask(__name__, template_folder="reports/templates")
+app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.config["SERVER_NAME"] = None
+# Debug: log template loading
+original_get_source = app.jinja_env.loader.get_source
+def debug_get_source(env, template):
+    result = original_get_source(env, template)
+    print(f"[TEMPLATE LOAD] {template} from {result[1]}")
+    return result
+app.jinja_env.loader.get_source = debug_get_source
 # Stable persistent secret key so user sessions survive server restarts and code updates
 app.secret_key = ENV.get("SPI_WEBAPP_SECRET", "spi-tangguh-lng-mirror-session-secret-ssot-2026")
-app.config["PERMANENT_SESSION_LIFETIME"] = datetime.timedelta(days=30)
+app.config["PERMANENT_SESSION_LIFETIME"] = datetime.timedelta(hours=8)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+
+@app.after_request
+def _sec_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
 
 UNIT_RE = re.compile(r"^\d+$")
 
@@ -37,22 +150,27 @@ def clean_row(r):
         return [clean_val(c) for c in r]
     return clean_val(r)
 
-SPI_TABLES_CACHE = set()
+SPI_TABLES_CACHE = {}
 
-def get_spi_tables():
-    global SPI_TABLES_CACHE
-    if not SPI_TABLES_CACHE:
+def get_spi_tables(env=None):
+    e = env or ENV
+    dom = e.get("SPI_DOMAIN", DOMAIN)
+    if e.get("SPI_BACKEND") == "mssql":
+        loc = e.get("MSSQL_SERVER", "") + "|" + e.get("MSSQL_DATABASE", "")
+    else:
+        loc = e.get("SPI_DB_HOST", "") + "|" + e.get("SPI_DATABASE", "")
+    key = (loc, dom)
+    if key not in SPI_TABLES_CACHE:
         try:
-            res = spi_query(f"SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='{DOMAIN}'", ENV)
-            if isinstance(res, list):
-                SPI_TABLES_CACHE = set(r[0].upper() for r in res if r and isinstance(r, list) and r[0])
+            res = spi_query(f"SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='{dom}'", e)
+            SPI_TABLES_CACHE[key] = set(r[0].upper() for r in res if r and isinstance(r, list) and r[0]) if isinstance(res, list) else set()
         except Exception:
-            pass
-    return SPI_TABLES_CACHE
+            SPI_TABLES_CACHE[key] = set()
+    return SPI_TABLES_CACHE[key]
 
-def auto_qualify(sql, domain):
+def auto_qualify(sql, domain, env=None):
     s = sql.replace("<DOMAIN>", domain)
-    tbls = get_spi_tables()
+    tbls = get_spi_tables(env)
     if not tbls:
         return s
     def repl(m):
@@ -63,13 +181,23 @@ def auto_qualify(sql, domain):
     pattern = re.compile(rf"\b(UPDATE|FROM|INTO|JOIN)\s+(?!{domain}\.)([A-Za-z0-9_]+)\b", re.IGNORECASE)
     return pattern.sub(repl, s)
 
+def _apply_mssql_profile(e, db):
+    # Dua database MSSQL tinggal di server berbeda. UI memakai nama logis
+    # INTOOLS (server lama) dan COMPANY (server COMPAQ-CQ40).
+    if str(db or "").upper() == "COMPANY":
+        for k in ("SERVER", "PORT", "DATABASE", "USER", "PASS"):
+            e["MSSQL_" + k] = ENV.get("MSSQL2_" + k, e.get("MSSQL_" + k, ""))
+    else:
+        e["MSSQL_DATABASE"] = ENV.get("MSSQL_DATABASE", "CLIENT")
+
 def get_env_and_domain():
     d = None
     try:
         from flask import request as f_req, session as f_sess
         if f_req:
             req_d = f_req.args.get("domain")
-            if req_d and req_d.upper() in ["TLNG", "LNG"]:
+            _allowed = [str(x).upper() for x in (f_sess.get("allowed_domains") or ["TLNG", "LNG"])]
+            if req_d and req_d.upper() in _allowed:
                 f_sess["domain"] = req_d.upper()
         if f_sess:
             d = f_sess.get("domain")
@@ -79,6 +207,18 @@ def get_env_and_domain():
         d = ENV.get("SPI_DOMAIN", "LNG")
     e = dict(ENV)
     e["SPI_DOMAIN"] = d
+    try:
+        from flask import session as _s
+        if _s:
+            if _s.get("backend"):
+                e["SPI_BACKEND"] = _s["backend"]
+                e["SPI_REPORT_BACKEND"] = _s["backend"]
+            if _s.get("database"):
+                e["SPI_DATABASE"] = _s["database"]
+            if e.get("SPI_BACKEND") == "mssql":
+                _apply_mssql_profile(e, _s.get("database"))
+    except Exception:
+        pass
     if d.upper() == "TLNG":
         e["SPI_DOMAIN_LOGIN"] = "TLNG"
         e["SPI_DOMAIN_PASS"] = "TLNGPASS"
@@ -89,7 +229,7 @@ def get_env_and_domain():
 
 def q(sql):
     cur_env, cur_domain = get_env_and_domain()
-    sql = auto_qualify(sql, cur_domain)
+    sql = auto_qualify(sql, cur_domain, cur_env)
     rows = spi_query(sql, cur_env)
     if isinstance(rows, list):
         return [clean_row(r) for r in rows if r and not (isinstance(r, list) and any(str(c).startswith("Msg ") for c in r))]
@@ -97,7 +237,7 @@ def q(sql):
 
 def q_exec(sql):
     cur_env, cur_domain = get_env_and_domain()
-    sql = auto_qualify(sql, cur_domain)
+    sql = auto_qualify(sql, cur_domain, cur_env)
     head = sql.strip().split(None, 1)[0].upper() if sql.strip() else ""
     # DML must commit; spi_query never commits. Also DML fires SPI triggers,
     # which need a CURRENT_INFO row for this session (spi_exec ensures it).
@@ -114,6 +254,42 @@ def q_exec(sql):
     return res
 
 REF_CACHE = {}
+
+UD_META_CACHE = {}
+def _ud_meta():
+    if "udf" not in UD_META_CACHE:
+        try:
+            rows = q("SELECT RTRIM(COLUMN_NAME), RTRIM(COLUMN_HEADER) FROM <DOMAIN>.UDF_HEADER WHERE RTRIM(NVL(COLUMN_HEADER,'')) != '' ORDER BY COLUMN_NAME, PLANT_ID")
+            d = {}
+            for name, hdr in (rows or []):
+                if name and name not in d:
+                    d[name] = hdr
+        except Exception:
+            d = {}
+        UD_META_CACHE["udf"] = d
+    if "udt" not in UD_META_CACHE:
+        try:
+            cols = [r[0] for r in (q("SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER='LNG' AND TABLE_NAME='USER_DEFINED_TABLE' AND COLUMN_NAME LIKE 'USER_DEFINED_TABLE%_NAME' ORDER BY COLUMN_ID") or [])]
+            row = (q("SELECT " + ",".join(cols) + " FROM <DOMAIN>.USER_DEFINED_TABLE FETCH FIRST 1 ROWS ONLY") or [[]])[0]
+            d = {}
+            for i, c in enumerate(cols):
+                m = re.search(r"TABLE(\d+)_NAME", c)
+                if m and row[i]:
+                    d[int(m.group(1))] = row[i]
+        except Exception:
+            d = {}
+        UD_META_CACHE["udt"] = d
+    return UD_META_CACHE
+
+def udf_label(col, generic=None):
+    base = generic or col
+    custom = _ud_meta()["udf"].get(col, "")
+    return f"{custom} ({base})" if custom and custom != base else base
+
+def udt_label(idx, generic=None):
+    base = generic or f"UDT support {idx}"
+    custom = _ud_meta()["udt"].get(int(idx), "")
+    return f"{custom} ({base})" if custom and custom != base else base
 
 def get_ref_options(kind, unit_id=None):
     cache_key = f"{kind}_{unit_id}" if unit_id else kind
@@ -248,10 +424,35 @@ def cs(s):
 def can_edit():
     return bool(session.get("admin", False) or session.get("proj_admin", False) or session.get("sys_admin", False))
 
+_DEPT_META_CACHE = {}
+
 def render_tpl(tpl, **ctx):
     if "ic" not in ctx:
         ctx["ic"] = lambda k: Markup(ICONS.get(k, ""))
         ctx["icons"] = ICONS
+    if "admin_write_meta" not in ctx:
+        e0, d0 = get_env_and_domain()
+        _key = (e0.get("SPI_BACKEND"), e0.get("MSSQL_SERVER", e0.get("SPI_DB_HOST", "")),
+                e0.get("MSSQL_DATABASE", e0.get("SPI_DATABASE", "")), d0)
+        if _key not in _DEPT_META_CACHE:
+            try:
+                _DEPT_META_CACHE[_key] = [[r[0], r[1]] for r in spi_query(
+                    "SELECT DEPARTMENT_ID, DEPARTMENT_NAME FROM SPI_DBAMN.DEPARTMENT "
+                    "WHERE DEPARTMENT_NAME IS NOT NULL ORDER BY DEPARTMENT_NAME", e0)]
+            except Exception:
+                _DEPT_META_CACHE[_key] = []
+        _dept = _DEPT_META_CACHE[_key]
+        ctx["admin_write_meta"] = Markup(json.dumps({m: {"pk": c["pk"], "pkIdx": c.get("pkIdx", 0),
+            "cols": [{"n": x[0], "l": x[1], "t": x[2], "i": x[3]} for x in c["cols"]],
+            "ui": c.get("ui"), "dept": _dept} for m, c in ADMIN_WRITE.items()}))
+    if "SPI_ICON_JS" not in ctx:
+        ctx["SPI_ICON_JS"] = Markup("var SPI_ICON = " + json.dumps({k: str(v) for k, v in ICONS.items()}) + ";\nObject.assign(SPI_ICON,{k_folder:SPI_ICON.tfolder,k_doc:SPI_ICON.doc,k_tag:SPI_ICON.tag,k_cable:SPI_ICON.cable,k_loop:SPI_ICON.loop_arrow,k_bolt:SPI_ICON.electrical,k_link:SPI_ICON.cable,k_ede:SPI_ICON.doc});\nfunction iconHtml(x){ return (typeof SPI_ICON[x] !== 'undefined') ? SPI_ICON[x] : (x || ''); }")
+    if "SPI_REPORTS" not in ctx:
+        visible = _REPORTS if web_report_enabled() else {}
+        ctx["SPI_REPORTS"] = Markup(json.dumps(visible))
+    if "SPI_ACTIVE_UNIT" not in ctx:
+        # Unit pemilih (session.active_unit), bukan unit yang sedang dipointing di tree.
+        ctx["SPI_ACTIVE_UNIT"] = Markup(json.dumps(str(session.get("active_unit") or session.get("unit") or "")))
     if "clean_val" not in ctx:
         ctx["clean_val"] = clean_val
     return render_template_string(tpl, **ctx)
@@ -281,6 +482,17 @@ def get_user_domains(uid=None, is_sys_admin=False):
             e["SPI_DOMAIN"] = d
             e["SPI_DOMAIN_LOGIN"] = d
             e["SPI_DOMAIN_PASS"] = f"{d}PASS"
+            try:
+                from flask import session as _s
+                if _s:
+                    if _s.get("backend"):
+                        e["SPI_BACKEND"] = _s["backend"]
+                    if _s.get("database"):
+                        e["SPI_DATABASE"] = _s["database"]
+                    if e.get("SPI_BACKEND") == "mssql":
+                        _apply_mssql_profile(e, _s.get("database"))
+            except Exception:
+                pass
             res = spi_query(f"SELECT USER_ID FROM {d}.INTOOLS_USER WHERE USER_ID='{uid}'", e)
             if res and isinstance(res, list) and len(res) > 0 and not any("Msg " in str(r) for r in res):
                 allowed.append(d)
@@ -338,21 +550,115 @@ def serve_htmx_root():
     return send_from_directory(os.path.join(ROOT, "static"), "htmx.min.js")
 
 
+# ------------------------------------------------------------ login rate limit
+LOGIN_ATTEMPTS = {}
+LOGIN_MAX_FAIL = 5
+LOGIN_LOCK_MIN = 10
+
+def _client_ip():
+    return (request.headers.get("X-Forwarded-For") or request.remote_addr or "?").split(",")[0].strip()
+
+def _login_locked(key):
+    rec = LOGIN_ATTEMPTS.get(key)
+    if not rec:
+        return False
+    fails, ts = rec
+    return fails >= LOGIN_MAX_FAIL and (datetime.datetime.now() - ts).total_seconds() < LOGIN_LOCK_MIN * 60
+
+def _login_fail(key):
+    fails, _ = LOGIN_ATTEMPTS.get(key, (0, datetime.datetime.now()))
+    LOGIN_ATTEMPTS[key] = (fails + 1, datetime.datetime.now())
+
+def _login_ok(key):
+    LOGIN_ATTEMPTS.pop(key, None)
+
+
 # ------------------------------------------------------------ auth routes
+def _login_ctx():
+    srv = (session.get("backend") or "oracle").lower()
+    if srv not in ("oracle", "mssql"):
+        srv = "oracle"
+    if srv == "mssql":
+        dbs = ["INTOOLS", "COMPANY"]
+    else:
+        dbs = [ENV.get("SPI_DATABASE", "INTOOLS")]
+    cur = session.get("database") or dbs[0]
+    return {"server": srv, "database": cur, "profile": cur, "databases": dbs,
+            "servers": [("oracle", "ORACLE"), ("mssql", "MSSQL")]}
+
+def _db_down_error(e, srv=None, db=None):
+    # Koneksi/gateway mati harus tampil sebagai pesan di halaman login,
+    # bukan error page/redirect keluar.
+    t = str(e or "").lower()
+    if not any(k in t for k in ("timeout", "timed out", "refused", "unable to connect",
+                                "cannot connect", "can't connect", "network", "host is down",
+                                "08001", "08s01", "no route", "connection is dead")):
+        return None
+    label = "ORACLE" if srv == "oracle" else f"MSSQL / {db or 'INTOOLS'}"
+    return f"Server {label} DOWN / tidak dapat dihubungi. Akses server sedang off atau server down."
+
+def _quick_server_probe(srv, db):
+    # Probe socket cepat supaya server DOWN langsung terdeteksi di halaman login.
+    try:
+        if srv == "mssql" and str(db or "").upper() == "COMPANY":
+            host = ENV.get("MSSQL2_SERVER") or ENV.get("MSSQL_SERVER", "")
+            port = int(ENV.get("MSSQL2_PORT", "1433") or 1433)
+        elif srv == "mssql":
+            host, port = ENV.get("MSSQL_SERVER", ""), int(ENV.get("MSSQL_PORT", "1433") or 1433)
+        else:
+            host, port = ENV.get("SPI_DB_HOST", ""), int(ENV.get("SPI_DB_PORT", "1521") or 1521)
+        if not host:
+            return True
+        s = socket.create_connection((host, port), timeout=3)
+        s.close()
+        return True
+    except Exception:
+        return False
+
 @app.get("/login")
 def login_form():
     session.clear()
-    return render_tpl(LOGIN_HTML, err=None, profile=ENV.get("SPI_DATABASE", "CLIENT"))
+    _srv = (request.args.get("server") or "oracle").strip().lower()
+    if _srv in ("oracle", "mssql"):
+        session["backend"] = _srv
+    _db = request.args.get("database")
+    if _db:
+        session["database"] = _db
+    return render_tpl(LOGIN_HTML, admin_write_meta=Markup("{}"), err=None, **_login_ctx())
 
 @app.post("/login")
 def login_post():
     session.clear()
+    srv = (request.form.get("server") or "oracle").strip().lower()
+    db = (request.form.get("database") or "").strip()
+    session["backend"] = srv if srv in ("oracle", "mssql") else "oracle"
+    session["database"] = db or ENV.get("SPI_DATABASE", "INTOOLS")
+    if not _quick_server_probe(session["backend"], session["database"]):
+        label = "ORACLE" if session["backend"] == "oracle" else f"MSSQL / {session['database']}"
+        err = f"Server {label} DOWN / tidak dapat dihubungi. Akses server sedang off atau server down."
+        return render_tpl(LOGIN_HTML, admin_write_meta=Markup("{}"), err=err, **_login_ctx()), 200
+    # Domain dipakai q() untuk <DOMAIN> sebelum daftar domain pengguna diketahui.
+    if session["backend"] == "mssql" and str(session["database"]).upper() == "COMPANY":
+        try:
+            pr = q("SELECT RTRIM(PROJ_NAME) FROM SPI_DBAMN.PROJECT WHERE PROJ_ID>0 ORDER BY PROJ_ID")
+            session["domain"] = pr[0][0] if pr else "TANGGUH"
+        except Exception:
+            session["domain"] = "TANGGUH"
+    elif session["backend"] == "mssql":
+        session["domain"] = "TLNG"
+    else:
+        session["domain"] = ENV.get("SPI_DOMAIN", "LNG")
     u = cs((request.form.get("username") or request.form.get("user") or "").strip())
     p = cs(request.form.get("password") or request.form.get("pass") or "")
     err = None
     if not u or not p:
         err = "Username and password are required"
-        return render_tpl(LOGIN_HTML, err=err, profile=ENV.get("SPI_DATABASE", "CLIENT")), 401
+        return render_tpl(LOGIN_HTML, admin_write_meta=Markup("{}"), err=err, **_login_ctx()), 401
+
+    lock_key = f"{_client_ip()}|{u.upper()}"
+    if _login_locked(lock_key):
+        err = "Too many failed attempts. Try again later."
+        return render_tpl(LOGIN_HTML, admin_write_meta=Markup("{}"), err=err, **_login_ctx()), 429
 
     try:
         if u.upper() == "DBA":
@@ -378,8 +684,9 @@ def login_post():
                 break
 
         if not matched:
+            _login_fail(lock_key)
             err = "Invalid username or password"
-            return render_tpl(LOGIN_HTML, err=err, profile=ENV.get("SPI_DATABASE", "CLIENT")), 401
+            return render_tpl(LOGIN_HTML, admin_write_meta=Markup("{}"), err=err, **_login_ctx()), 401
 
         uid = matched[0]
         su = u if u.upper() == "DBA" else (matched[2] or matched[1] or u)
@@ -420,11 +727,21 @@ def login_post():
             session["domain"] = session["allowed_domains"][0] if session["allowed_domains"] else "LNG"
         session["unit"] = ""
         session["need_open"] = True
+        _login_ok(lock_key)
         return redirect("/")
     except Exception as e:
         app.logger.error(f"Login error for user {u}: {e}")
-        err = f"Database connection error: {str(e)}"
-        return render_tpl(LOGIN_HTML, err=err, profile=ENV.get("SPI_DATABASE", "CLIENT")), 500
+        srv = session.get("backend") or "oracle"
+        db = session.get("database") or ""
+        dom = session.get("domain") or ""
+        err = _db_down_error(e, srv, db) or "Login gagal. Periksa user dan password."
+        session.clear()
+        session["backend"] = srv
+        if db:
+            session["database"] = db
+        if dom:
+            session["domain"] = dom
+        return render_tpl(LOGIN_HTML, admin_write_meta=Markup("{}"), err=err, **_login_ctx()), 200
 
 @app.get("/logout")
 def logout():
@@ -444,7 +761,7 @@ def index():
         allunits = []
         for d in user_doms:
             try:
-                e = dict(ENV)
+                e = dict(cur_env)
                 e["SPI_DOMAIN"] = d
                 e["SPI_DOMAIN_LOGIN"] = d
                 e["SPI_DOMAIN_PASS"] = f"{d}PASS"
@@ -474,7 +791,8 @@ def index():
 @app.post("/api/select_unit")
 def api_select_unit():
     dom = request.form.get("domain")
-    if dom and dom.upper() in ["TLNG", "LNG"]:
+    _allowed = [str(x).upper() for x in (session.get("allowed_domains") or ["TLNG", "LNG"])]
+    if dom and dom.upper() in _allowed:
         session["domain"] = dom.upper()
     uid = request.form.get("unit_id")
     src = request.form.get("source", "")
@@ -495,17 +813,741 @@ def unit_clear():
     return redirect("/")
 
 
+@app.post("/api/report/ede/save")
+def api_report_ede_save():
+    """Commit edited Instrument List cells. Whitelisted direct columns only. Batch per tag: auto-rev + auto-remark."""
+    if not session.get("user"):
+        return jsonify(ok=False, error="Login diperlukan"), 401
+    if not can_edit():
+        return jsonify(ok=False, error="Akses edit tidak tersedia"), 403
+    try:
+        from reports.render_report import EDE_EDITABLE, EDE_LOOKUP_SQL
+    except Exception as exc:
+        return jsonify(ok=False, error=str(exc)), 500
+    body = request.get_json(silent=True) or {}
+    edits = body.get("edits") or []
+    kind = str(body.get("kind") or "instrument_list")
+    try:
+        from reports.render_report import EDE_EDITABLE, EDE_WRITABLE, EDE_LOOKUP_SQL, load_overlay
+        sql_map = (load_overlay(kind) or {}).get("sql_ede") or {}
+    except Exception as exc:
+        return jsonify(ok=False, error=str(exc)), 500
+    if not isinstance(sql_map, dict):
+        return jsonify(ok=False, error="sql_ede harus object JSON"), 400
+    if not isinstance(edits, list) or len(edits) > 500:
+        return jsonify(ok=False, error="edits harus array maks. 500 item"), 400
+    cur_env, _cur_domain = get_env_and_domain()
+    _pressure_codes = None
+    saved, skipped = 0, []
+    numeric = {"rng_min", "rng_max"}
+    
+    # --- Group edits by CMPNT_ID (one transaction per tag) ---
+    cid_edits = {}
+    for e in edits:
+        if not isinstance(e, dict):
+            skipped.append({"reason": "format item salah"})
+            continue
+        field = str(e.get("field") or "")
+        if field not in EDE_EDITABLE:
+            skipped.append({"field": field, "reason": "field bukan EDE writable"})
+            continue
+        try:
+            cid = int(str(e.get("id") or "").strip())
+        except (TypeError, ValueError):
+            skipped.append({"field": field, "reason": "cmpnt_id tidak valid"})
+            continue
+        raw_val = str(e.get("value") if e.get("value") is not None else "").strip()
+        val = None if raw_val == "__NULL__" else raw_val
+        if val is not None and len(val) > 400:
+            skipped.append({"field": field, "reason": "nilai terlalu panjang"})
+            continue
+        if field == "interlock" and val is not None:
+            val = val[:22]
+        if field == "uom" and val is not None:
+            parts = val.rsplit("|", 1)
+            base, flag = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+            if not base or flag not in {"D", "G", "A"}:
+                skipped.append({"field": field, "id": cid,
+                                "reason": "UOM harus dipilih dari daftar"})
+                continue
+            if flag in {"G", "A"}:
+                if _pressure_codes is None:
+                    try:
+                        q = auto_qualify(
+                            "SELECT UOM_CODE FROM <DOMAIN>.UNIT_OF_MEASURE "
+                            "WHERE UOM_TYPE='PR' AND ISNULL(UOM_ENABLE_FLG,'Y')='Y'",
+                            _cur_domain, cur_env)
+                        _pressure_codes = {
+                            str(r[0]).strip() for r in (spi_query(q, env=cur_env) or [])
+                        }
+                    except Exception:
+                        _pressure_codes = set()
+                if base not in _pressure_codes:
+                    skipped.append({"field": field, "id": cid,
+                                    "reason": "G/A hanya untuk satuan tekanan"})
+                    continue
+        if field in numeric and val is not None:
+            try:
+                val = float(val)
+            except ValueError:
+                skipped.append({"field": field, "reason": "nilai harus angka"})
+                continue
+        if field in EDE_LOOKUP_SQL:
+            default_sql = EDE_LOOKUP_SQL[field]
+        else:
+            table, col = EDE_WRITABLE[field]
+            sets = f"{col}=:val"
+            if table == "COMPONENT":
+                sets += ", CHG_STATUS='M'"
+            default_sql = f"UPDATE <DOMAIN>.{table} SET {sets} WHERE CMPNT_ID=:cid"
+        sql = str(sql_map.get(field) or default_sql)
+        if sql != default_sql:
+            low = sql.lower().lstrip()
+            binds = set(re.findall(r":([A-Za-z0-9_]+)", sql))
+            if (not low.startswith("update") or ";" in sql
+                    or binds != {"val", "cid"}
+                    or re.search(r"\b(delete|insert|drop|alter|truncate|exec|merge)\b", low)):
+                skipped.append({"field": field, "id": cid,
+                                "reason": "sql_ede tidak aman (UPDATE + :val/:cid hanya)"})
+                continue
+        if cid not in cid_edits:
+            cid_edits[cid] = []
+        cid_edits[cid].append({"field": field, "val": val, "sql": sql})
+    
+    # --- Process each tag once ---
+    for cid, tag_edits in cid_edits.items():
+        try:
+            # Fetch old values for all fields
+            old_vals = {}
+            for e in tag_edits:
+                field = e["field"]
+                if field in EDE_WRITABLE:
+                    t, c = EDE_WRITABLE[field]
+                    if t in ("COMPONENT", "UDF_COMPONENT"):
+                        q = auto_qualify(f"SELECT {c} FROM <DOMAIN>.{t} WHERE CMPNT_ID={cid}", _cur_domain, cur_env)
+                        r = spi_query(q, env=cur_env)
+                        if r and r[0]:
+                            old_vals[field] = str(r[0][0]) if r[0][0] is not None else ""
+            
+            # Execute all updates
+            for e in tag_edits:
+                spi_exec_params(e["sql"], {"val": e["val"], "cid": cid}, env=cur_env)
+            
+            # Build concise remark (exclude rev and remark fields from triggering auto-rev/remark)
+            parts = []
+            cal_min = cal_max = cal_uom = None
+            for e in tag_edits:
+                field = e["field"]
+                val = e["val"]
+                old = old_vals.get(field, "")
+                if val is not None and val != old:
+                    # Skip auto-remark/rev for manual rev/remark edits
+                    if field in ("rev", "remark"):
+                        continue
+                    if field == "rng_min":
+                        cal_min = val
+                    elif field == "rng_max":
+                        cal_max = val
+                    elif field == "uom":
+                        cal_uom = val
+                    else:
+                        parts.append(f"{field}: {old} \u2192 {val}")
+            
+            if cal_min is not None or cal_max is not None:
+                uom_disp = cal_uom or old_vals.get("uom", "")
+                lo = cal_min if cal_min is not None else old_vals.get("rng_min", "")
+                hi = cal_max if cal_max is not None else old_vals.get("rng_max", "")
+                parts.append(f"Calib. Range: {lo}-{hi} {uom_disp}")
+            
+            if parts:
+                remark_text = "; ".join(parts)
+                upd_r = auto_qualify(f"UPDATE <DOMAIN>.COMPONENT SET REMARK1=COALESCE(REMARK1,'') + '; ' + :rem, CHG_STATUS='M' WHERE CMPNT_ID={cid}", _cur_domain, cur_env)
+                spi_exec_params(upd_r, {"rem": remark_text}, env=cur_env)
+            
+            # Check if any non-rev/remark field was actually changed
+            has_real_change = False
+            for e in tag_edits:
+                field = e["field"]
+                val = e["val"]
+                old = old_vals.get(field, "")
+                if val is not None and val != old and field not in ("rev", "remark"):
+                    has_real_change = True
+                    break
+            
+            # Increment revision preserving format (Z01->Z02, 4->5, A01->A02) - only if real changes
+            if has_real_change:
+                rev_q = auto_qualify(f"SELECT UDF_C35 FROM <DOMAIN>.UDF_COMPONENT WHERE CMPNT_ID={cid}", _cur_domain, cur_env)
+                r = spi_query(rev_q, env=cur_env)
+                if r and r[0]:
+                    cur_rev = str(r[0][0]).strip()
+                    m = re.match(r"([A-Za-z]*)(\d+)$", cur_rev)
+                    if m:
+                        prefix, num = m.group(1), int(m.group(2))
+                        next_rev = f"{prefix}{num+1:02d}"
+                    else:
+                        next_rev = "1"
+                    upd_rev = auto_qualify(f"UPDATE <DOMAIN>.UDF_COMPONENT SET UDF_C35=:rv WHERE CMPNT_ID={cid}", _cur_domain, cur_env)
+                    spi_exec_params(upd_rev, {"rv": next_rev}, env=cur_env)
+            
+            saved += len(tag_edits)
+        except Exception as exc:
+            skipped.append({"field": tag_edits[0]["field"] if tag_edits else "", "id": cid, "reason": str(exc)[:180]})
+    append_audit("ede_report", str(body.get("unit") or ""), {"saved": saved, "skipped": skipped})
+    return jsonify(ok=not skipped, saved=saved, skipped=skipped)
+
+
+# ------------------------------------------------------------ report routes
+# One runtime for tree right-click and AI chat. Scope always normalized server-side.
+@app.route("/report/<kind>", methods=["GET", "POST"])
+def report_view(kind):
+    if "user" not in session:
+        return redirect("/login")
+    if not web_report_enabled():
+        return "Report runtime dinonaktifkan (WEB_REPORT_ENABLED=false)", 501
+    spec = _REPORTS.get(kind)
+    if not spec:
+        return "Report tidak dikenal", 404
+    try:
+        scope = _normalize_scope(request.args.get("f", "{}"), spec["allowed_filters"])
+    except Exception as e:
+        return f"Scope tidak valid: {e}", 400
+    rev = request.args.get("rev") or session.get("report_rev:" + kind) or None
+    if request.args.get("raw") == "1":
+        try:
+            import base64
+            from reports.render_report import render_html
+            ov = None
+            pv = request.form.get("preview") if request.method == "POST" else ""
+            if pv:
+                ov = json.loads(pv)
+            else:
+                pv = request.args.get("preview") or ""
+                if pv:
+                    ov = json.loads(base64.b64decode(pv).decode("utf-8"))
+            if ov is not None:
+                err = _overlay_validate(ov)
+                if err:
+                    return f"Preview overlay tidak valid: {err}", 400
+            theme = request.args.get("theme") if request.args.get("theme") in ("dark", "light") else None
+            blank = request.args.get("blank") == "1"
+            db_env, _dom = get_env_and_domain()
+            rschema = ("TLNG" if str(db_env.get("SPI_BACKEND") or "").lower() == "mssql"
+                       else (db_env.get("SPI_DOMAIN") or "LNG"))
+            if blank and not (scope or {}).get("filters"):
+                au = session.get("active_unit") or session.get("unit")
+                if au:
+                    scope = {"filters": [{"f": "unit_num", "op": "eq", "v": [str(au)]}],
+                             "mode": "all"}
+            body = render_html(kind, scope=scope, rev=rev, schema=rschema,
+                               overlay=ov, theme=theme, blank=blank, db_env=db_env)
+        except Exception as e:
+            return f"Report gagal: {e}", 500
+        return body, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store, must-revalidate"}
+
+    q = "?f=" + quote(json.dumps(scope), safe="") + ("&rev=" + quote(rev, safe="") if rev else "")
+    src = "/report/" + quote(kind, safe="") + q + "&raw=1"
+    title = spec["label"] + " — " + _scope_label(scope)
+    return f"""<div class="report-host" data-kind="{kind}" data-scope="{quote(json.dumps(scope), safe='')}">
+<style>
+.report-host{{display:flex;flex-direction:column;height:100%;min-height:0;background:#eef2f6}}
+.report-toolbar{{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #c8d2de;background:#fff;font:13px Arial,sans-serif;flex:0 0 auto}}
+.report-toolbar .rt-title{{font-weight:700;margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.report-toolbar button{{padding:5px 11px;border:1px solid #b9c5d2;border-radius:4px;background:#f7f9fc;cursor:pointer}}
+.report-toolbar .rt-legend{{display:inline-flex;align-items:center;gap:4px;color:#4a5b6d;white-space:nowrap}}
+.report-toolbar .rt-swatch{{width:11px;height:11px;display:inline-block;border-radius:2px;background:#eaf3ff}}
+.report-toolbar .rt-swatch.chg{{background:#fff0d6}}
+.dark-theme .report-toolbar{{background:#1b2530;border-color:#35465a;color:#dbe4ee}}
+.dark-theme .report-toolbar button{{background:#263342;border-color:#43546a;color:#dbe4ee}}
+.dark-theme .report-toolbar .rt-legend{{color:#aebdcc}}
+.dark-theme .report-toolbar .rt-swatch{{background:#123455}}
+.dark-theme .report-toolbar .rt-swatch.chg{{background:#3d2a12}}
+.report-host iframe{{flex:1 1 auto;width:100%;border:0;background:#fff}}
+.dark-theme .report-host iframe{{background:#12161c}}
+</style>
+<div class="report-toolbar"><span class="rt-title">{title}</span>
+<span class="rt-legend"><i class="rt-swatch"></i>EDE</span>
+<span class="rt-legend"><i class="rt-swatch chg"></i>belum disimpan</span>
+<button onclick="edeSave(this)" title="Simpan hanya sel yang berubah">Simpan EDE</button>
+<button onclick="reportPrint(this)">Print PDF</button>
+<button onclick="reportRefresh(this)">Refresh</button>
+<button onclick="reportClose(this)">Close</button></div>
+<iframe title="{title}" data-src="{src}" src="{src}" onload="reportSyncTheme(this)"></iframe></div>"""
+
+
+@app.post("/api/report/rev/<kind>")
+def api_report_rev(kind):
+    if "user" not in session:
+        return jsonify(ok=False, error="Login diperlukan"), 401
+    if kind not in OVERLAY_ALLOWED:
+        return jsonify(ok=False, error="Report tidak dikenal"), 404
+    import re as _re
+    rev = str((request.get_json(silent=True) or {}).get("rev") or "").strip().upper()
+    if rev and not _re.fullmatch(r"[A-Z0-9]{1,6}", rev):
+        return jsonify(ok=False, error="Format REV tidak valid"), 400
+    key = "report_rev:" + kind
+    if rev:
+        session[key] = rev
+    else:
+        session.pop(key, None)
+    append_audit("report_rev", kind, {"rev": rev or None})
+    return jsonify(ok=True, rev=rev or None)
+
+
+# ------------------------------------------------------------ admin report overlay
+# Admin edits a JSON config, never the Jinja/CSS file. Only instrument_list is
+# exposed. Backup + audit keep the config reversible.
+OVERLAY_ALLOWED = set(_REPORTS)
+
+def _overlay_file(kind):
+    from reports.render_report import overlay_path
+    return overlay_path(kind)
+
+def _overlay_validate(cfg):
+    if not isinstance(cfg, dict):
+        return "Config harus object JSON"
+    for g in ("line", "font", "orient", "layout"):
+        if g in cfg and not isinstance(cfg[g], dict):
+            return f"{g} harus object"
+    for k in ("columns", "titleblock_widths"):
+        if k in cfg:
+            v = cfg[k]
+            sizes = range(1, 41) if k == "columns" else (4,)
+            if not isinstance(v, list) or len(v) not in sizes or not all(isinstance(x, (int, float)) and x > 0 for x in v):
+                return (f"{k} harus array angka positif (1..40 item)" if k == "columns"
+                        else f"{k} harus 4 angka positif")
+    if "logos" in cfg:
+        lg = cfg["logos"]
+        if not isinstance(lg, dict):
+            return "logos harus object"
+        for k in ("client", "contractor"):
+            v = lg.get(k) or ""
+            if not isinstance(v, str):
+                return f"logos.{k} harus teks"
+            if len(v) > 1500000:
+                return f"logos.{k} terlalu besar"
+            if v and not (v.startswith("data:image/") or v.startswith("http://")
+                          or v.startswith("https://") or v.startswith("/")):
+                return f"logos.{k} harus URL, /path, atau data:image/..."
+    if "grid" in cfg:
+        g = cfg["grid"]
+        if not isinstance(g, list) or not (1 <= len(g) <= 30):
+            return "grid harus array 1..30 kolom"
+        for c in g:
+            if not isinstance(c, dict):
+                return "setiap grid harus object"
+            for k in ("h", "d"):
+                v = c.get(k)
+                if not isinstance(v, list) or len(v) != 3:
+                    return f"grid.{k} harus 3 baris"
+            if not isinstance(c.get("w"), (int, float)) or c["w"] <= 0:
+                return "grid.w harus angka positif"
+            if "align" in c and c["align"] not in ("left", "center", "right", "justify"):
+                return "grid.align hanya left/center/right/justify"
+            if "valign" in c and c["valign"] not in ("top", "middle", "bottom"):
+                return "grid.valign hanya top/middle/bottom"
+            if "wrap" in c and not isinstance(c["wrap"], bool):
+                return "grid.wrap harus checkbox"
+            dspan = c.get("dspan", 1)
+            if not isinstance(dspan, int) or dspan not in (1, 3):
+                return "grid.dspan hanya 1 atau 3"
+            for kk in ("hrs", "drs", "hcs", "dcs"):
+                if kk in c:
+                    vv = c[kk]
+                    if (not isinstance(vv, list) or len(vv) != 3
+                            or any(not isinstance(x, int) or x < 0 or x > 17 for x in vv)):
+                        return f"grid.{kk} harus 3 angka 0..17"
+            if k == "columns" and len(v) != 17:
+                return "columns harus 17 lebar kolom"
+            if k == "titleblock_widths" and len(v) != 4:
+                return "titleblock_widths harus 4 lebar"
+    for kk in ("sql_report", "sql_ede"):
+        if kk in cfg and cfg[kk] not in (None, "", {}):
+            vv = cfg[kk]
+            checks = [vv] if kk == "sql_report" else (
+                [vv[k] for k in vv] if isinstance(vv, dict) else [vv])
+            if any(not isinstance(s, str) or ";" in s or
+                   not re.match(r"^\s*(SELECT|WITH|UPDATE)\b", s, re.I)
+                   for s in checks):
+                return f"{kk} harus statement SQL tunggal tanpa titik koma"
+    if "fields" in cfg and not isinstance(cfg["fields"], dict):
+        return "fields harus object"
+    if "lookups" in cfg:
+        lk = cfg["lookups"]
+        if not isinstance(lk, dict) or not all(isinstance(x, list) for x in lk.values()):
+            return "lookups harus object berisi array"
+    return None
+
+def _overlay_slots(kind):
+    from reports.render_report import REPORTS, TPL_DIR
+    try:
+        s = (TPL_DIR / REPORTS[kind]["template"]).read_text(encoding="utf-8")
+    except (OSError, KeyError):
+        return [], []
+    fields = sorted(set(re.findall(r'data-field="([^"]+)"', s)))
+    looks = sorted(set(re.findall(r'data-lookup="([^"]+)"', s)))
+    return fields, looks
+
+OVERLAY_EDITOR = """<!doctype html><html><head><meta charset="utf-8"><title>Report Template Overlay — {{ kind }}</title>
+<style>
+html{height:100%;overflow-y:auto;background:#f5f7fa}
+body{font:13px Arial;margin:0;padding:10px 12px 18px;min-height:100%;box-sizing:border-box;background:#f5f7fa;color:#222}
+h3{margin:0 0 8px}button{padding:6px 12px;font-size:13px;cursor:pointer;margin:2px}
+.msg{padding:8px;margin:8px 0}.ok{background:#e7f7ec}.err{background:#fdeaea}
+small{color:#555}details{background:#fff;border:1px solid #ccd;padding:10px 14px;margin:10px 0}summary{cursor:pointer;font-weight:bold}
+table{border-collapse:collapse;margin:8px 0;font-size:12px}td,th{border:1px solid #ccd;padding:3px 5px;vertical-align:top}
+th{background:#eef2f7;text-align:left}code{background:#eef2f7;padding:1px 4px;font:12px monospace}
+.slots{font:12px/1.7 monospace;word-break:break-word}
+#gridWrap{overflow-x:auto;overflow-y:hidden;max-width:100%;box-sizing:border-box;background:#fff;border:1px solid #ccd;padding:8px}
+#grid{width:max-content;min-width:100%}
+#grid td input[type=text]{width:92px;font:11px monospace;padding:2px}
+#grid td input.w{width:52px}#grid td select{font:11px Arial}
+#preview{width:100%;height:430px;max-width:100%;box-sizing:border-box;border:1px solid #ccd;background:#fff;margin-top:8px}
+.bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0}
+textarea{width:100%;font:11px/1.4 monospace;padding:6px;box-sizing:border-box}
+.hint{font-size:12px;color:#555}
+.table-logo td{padding:4px 6px}.table-logo input[type=text]{width:340px;font:11px monospace;padding:3px}
+.table-logo input[type=file]{font:11px Arial;max-width:170px}
+</style></head><body>
+<h3>Report Template Overlay — {{ kind }}</h3>
+<p><small>Edit lewat tabel, lalu <b>Simpan dari form</b>. Pratinjau langsung memakai konfigurasi di form, bukan file tersimpan. JSON tetap tersedia sebagai mode lanjutan.</small></p>
+{% if msg %}<div class="msg {{ cls }}">{{ msg }}</div>{% endif %}
+<div class="bar"><button onclick="addCol()">+ Tambah kolom</button>
+<button onclick="syncAndSave()">Simpan dari form</button>
+<button onclick="refreshPreview()">Refresh pratinjau</button>
+<button onclick="move(-1)">↑ Naik</button><button onclick="move(1)">↓ Turun</button>
+<button onclick="delCol()">Hapus kolom</button>
+<select id="selCol"></select></div>
+<div id="gridWrap"><table id="grid"><thead><tr>
+<th>Kolom</th><th>Width %</th><th>Header 1</th><th>Header 2</th><th>Header 3</th>
+<th>Data 1</th><th>Data 2</th><th>Data 3</th><th>Data rowspan</th><th>Header span</th><th>Data span</th><th>Header colspan</th><th>Data colspan</th><th>V Align</th><th>H Align</th><th>Wrap</th><th>Sembunyi</th>
+</tr></thead><tbody></tbody></table></div>
+<details open><summary>Logo Header 1 — kolom 1 client, kolom 2 contractor</summary>
+<p class="hint">Isi URL, <code>/path</code>, atau pilih file PNG/JPG (disimpan sebagai data URL di overlay JSON). Kosongkan untuk tanpa logo.</p>
+<table class="table-logo"><tr><th>Client logo (kolom 1)</th><th>Contractor logo (kolom 2)</th></tr><tr>
+<td><input id="logoClient" type="text" spellcheck="false" placeholder="https://… atau data:image/png;base64,…"><br><input id="logoClientFile" type="file" accept="image/*" onchange="logoFile(this,'logoClient')"></td>
+<td><input id="logoContractor" type="text" spellcheck="false" placeholder="https://… atau data:image/png;base64,…"><br><input id="logoContractorFile" type="file" accept="image/*" onchange="logoFile(this,'logoContractor')"></td>
+</tr></table></details>
+<iframe id="preview" name="preview" title="Pratinjau"></iframe>
+<details open><summary>SQL report &amp; SQL EDE (terhubung WebSPI)</summary>
+<p class="hint">Kosongkan untuk memakai SQL bawaan generator. Bind report: <code>:unit_num</code>, <code>:w0_0</code>… Bind EDE: <code>:val</code>, <code>:cid</code>. <code>&lt;DOMAIN&gt;</code> diganti schema saat eksekusi.</p>
+<label>SQL Report<br><textarea id="sqlReport" data-sql="report" rows="12" spellcheck="false">{{ sql_report_value|e }}</textarea></label>
+{% for f, s in sql_ede_value.items() %}
+<label>SQL EDE — {{ f }}<br><textarea data-sql-ede="{{ f }}" rows="3" spellcheck="false">{{ s|e }}</textarea></label>
+{% endfor %}
+</details>
+<details><summary>JSON lanjutan + panduan</summary>
+<small>Template HTML/Jinja tidak disunting. File lama disimpan sebagai <code>.overlay.bak.json</code>. Perubahan dipakai render berikutnya tanpa restart.</small>
+<table>
+<tr><th>Key</th><th>Fungsi</th><th>Contoh</th></tr>
+<tr><td><code>line</code></td><td>Tebal garis tepi / dalam / fokus.</td><td><code>"outer":"1pt"</code></td></tr>
+<tr><td><code>font</code></td><td>Font sel / header / titleblock.</td><td><code>"cell":"7pt/1.05 Arial"</code></td></tr>
+<tr><td><code>orient</code></td><td>Arah teks status / calibration.</td><td><code>"status":"vertical"</code></td></tr>
+<tr><td><code>layout</code></td><td>Margin sheet, gap loop, tinggi baris.</td><td><code>"loop_gap":"0.3mm"</code></td></tr>
+<tr><td><code>titleblock_widths</code></td><td>4 angka persen Project/Rev/Doc/Unit.</td><td><code>[52,16,14,18]</code></td></tr>
+<tr><td><code>logos</code></td><td>Logo client &amp; contractor di Header 1 kolom 1/2.</td><td><code>{"client":"/static/client.png","contractor":"data:image/png;base64,..."}</code></td></tr>
+<tr><td><code>fields</code></td><td>Petakan slot → kunci data.</td><td><code>"signal":"io_type"</code></td></tr>
+<tr><td><code>hcs</code> / <code>dcs</code></td><td>Gabung lebih dari 1 kolom (header / data), per 3 subrow.</td><td><code>"dcs":[2,0,1]</code></td></tr>
+<tr><td><code>sql_report</code> / <code>sql_ede</code></td><td>SQL override yang dipakai renderer / EDE WebSPI. Kosong = bawaan generator.</td><td><code>"sql_ede":{"service":"UPDATE ... :val ... :cid"}</code></td></tr>
+<tr><td><code>lookups</code></td><td>Pilihan dropdown per slot.</td><td><code>"signal":["4-20mA"]</code></td></tr>
+<tr><td><code>grid</code></td><td>Struktur kolom: h=data header 3 baris, d=slot data 3 baris, w=lebar %, dspan=1/3, hrs=span header per baris, hidden=sembunyikan.</td><td><code>"hrs":[3,0,0],"hcs":[2,0,1]</code></td></tr>
+</table>
+<p><b>Slot data</b><br><span class="slots">{{ slots|join(', ') }}</span></p>
+<p><b>Slot dropdown</b><br><span class="slots">{{ looks|join(', ') if looks else '—' }}</span></p>
+<p><small>Kolom bisa ditambah/dihapus lewat tabel. Isi <code>Data</code> memakai slot di atas; field yang bisa ditulis ulang (EDE) ditandai biru bertitik di report. Kunci data baru tetap harus ditambahkan di generator dulu.</small></p>
+<form method="post" id="jsonForm"><input type="hidden" name="raw" value="1"><textarea name="cfg" id="cfg" spellcheck="false" style="width:100%;height:38vh;font:12px/1.5 monospace;padding:10px;box-sizing:border-box">{{ cfg }}</textarea><br>
+<button type="submit">Simpan JSON apa adanya</button> <button type="button" onclick="loadJSON()">Muat JSON ke form</button></form>
+</details>
+<script id="seed" type="application/json">{{ seed|safe }}</script>
+<script>
+var CFG=JSON.parse(document.getElementById('seed').textContent);
+var SLOTS={{ slots_json|safe }};
+var SCOPE={{ scope_json|safe }};
+var SELECTED=0;
+function readLogos(){var c=document.getElementById('logoClient'),k=document.getElementById('logoContractor');return {client:(c?c.value:'').trim(),contractor:(k?k.value:'').trim()};}
+function initLogos(){var L=CFG.logos||{};document.getElementById('logoClient').value=L.client||'';document.getElementById('logoContractor').value=L.contractor||'';}
+function logoFile(inp,id){var f=inp.files&&inp.files[0];if(!f)return;if(f.size>512*1024){alert('Logo maks 512 KB');inp.value='';return;}var r=new FileReader();r.onload=function(){document.getElementById(id).value=r.result;refreshPreview();};r.readAsDataURL(f);}
+function val(i,n,d){var x=document.querySelector('[data-i="'+i+'"][data-n="'+n+'"]');return x?x.value:(d||'');}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function renderGrid(){
+  var g=CFG.grid||[], tb=document.querySelector('#grid tbody'), sel=document.getElementById('selCol');
+  tb.innerHTML='';sel.innerHTML='';
+  g.forEach(function(c,i){
+    var tr=document.createElement('tr');
+    var inp=function(n,v,w){return '<input type="text" data-i="'+i+'" data-n="'+n+'" class="'+(w||'')+'" value="'+esc(v)+'">';};
+    var opt=function(n,vals,v){return '<select data-i="'+i+'" data-n="'+n+'">'+vals.map(function(x){return '<option value="'+x+'"'+(x===v?' selected':'')+'>'+x+'</option>';}).join('')+'</select>';};
+    var leftCls=['lc','c-tag','c-parent','c-svc','c-ins','c-pid','c-fac','c-remark'];
+    var effA=c.align||(leftCls.some(function(x){return (c.cls||'').split(' ').indexOf(x)>=0})?'left':'center');
+    var effV=c.valign||'middle';
+    var h=c.h||['','',''],d=c.d||['','',''],hrs=c.hrs||[1,1,1];
+    tr.innerHTML='<td>'+(i+1)+'</td><td>'+inp('w',c.w,'w')+'</td>'+
+      '<td>'+inp('h0',h[0])+'</td><td>'+inp('h1',h[1])+'</td><td>'+inp('h2',h[2])+'</td>'+
+      '<td><input list="slotList" data-i="'+i+'" data-n="d0" value="'+esc(d[0])+'"></td>'+
+      '<td><input list="slotList" data-i="'+i+'" data-n="d1" value="'+esc(d[1])+'"></td>'+
+      '<td><input list="slotList" data-i="'+i+'" data-n="d2" value="'+esc(d[2])+'"></td>'+
+      '<td><select data-i="'+i+'" data-n="dspan"><option value="1"'+(c.dspan===1?' selected':'')+'>1</option>'+
+      '<option value="3"'+(c.dspan===3?' selected':'')+'>3</option></select></td>'+
+      '<td>'+inp('hrs',hrs.join(','),'w')+'</td>'+
+      '<td>'+inp('drs',(c.drs||[1,1,1]).join(','),'w')+'</td>'+
+      '<td>'+inp('hcs',(c.hcs||[1,1,1]).join(','),'w')+'</td>'+
+      '<td>'+inp('dcs',(c.dcs||[1,1,1]).join(','),'w')+'</td>'+
+      '<td>'+opt('valign',['top','middle','bottom'],effV)+'</td>'+
+      '<td>'+opt('align',['left','center','right','justify'],effA)+'</td>'+
+      '<td><input type="checkbox" data-i="'+i+'" data-n="wrap"'+((c.wrap!==undefined?c.wrap:(c.cls||'').indexOf('c-remark')>=0)?' checked':'')+'></td>'+
+      '<td><input type="checkbox" data-i="'+i+'" data-n="hidden"'+(c.hidden?' checked':'')+'></td>';
+    tb.appendChild(tr);
+    var o=document.createElement('option');o.value=i;o.textContent='Kolom '+(i+1);sel.appendChild(o);
+  });
+  if(g.length)sel.value=String(Math.min(SELECTED,g.length-1));
+  var dl=document.getElementById('slotList');
+  if(!dl){dl=document.createElement('datalist');dl.id='slotList';document.body.appendChild(dl);}
+  dl.innerHTML=SLOTS.map(function(x){return '<option value="'+esc(x)+'">';}).join('');
+}
+function readGrid(){
+  var g=CFG.grid||[];
+  g.forEach(function(c,i){
+    c.w=Number(val(i,'w',c.w))||5;
+    c.h=[val(i,'h0',(c.h||[])[0]),val(i,'h1',(c.h||[])[1]),val(i,'h2',(c.h||[])[2])];
+    c.d=[val(i,'d0',(c.d||[])[0]),val(i,'d1',(c.d||[])[1]),val(i,'d2',(c.d||[])[2])];
+    var el=document.querySelector('[data-i="'+i+'"][data-n="dspan"]');c.dspan=Number(el?el.value:1);
+    var hrs=document.querySelector('[data-i="'+i+'"][data-n="hrs"]');
+    c.hrs=String(hrs?hrs.value:'1,1,1').split(',').map(function(x){return Math.max(0,parseInt(x,10)||0);});
+    var drs=document.querySelector('[data-i="'+i+'"][data-n="drs"]');
+    c.drs=String(drs?drs.value:'1,1,1').split(',').map(function(x){return Math.max(0,parseInt(x,10)||0);});
+    var hcs=document.querySelector('[data-i="'+i+'"][data-n="hcs"]');
+    c.hcs=String(hcs?hcs.value:'1,1,1').split(',').map(function(x){return Math.max(1,parseInt(x,10)||1);});
+    var dcs=document.querySelector('[data-i="'+i+'"][data-n="dcs"]');
+    c.dcs=String(dcs?dcs.value:'1,1,1').split(',').map(function(x){return Math.max(1,parseInt(x,10)||1);});
+    var va=document.querySelector('[data-i="'+i+'"][data-n="valign"]');c.valign=va?va.value:'middle';
+    var al=document.querySelector('[data-i="'+i+'"][data-n="align"]');c.align=al?al.value:'left';
+    var wrp=document.querySelector('[data-i="'+i+'"][data-n="wrap"]');c.wrap=!!(wrp&&wrp.checked);
+    var hid=document.querySelector('[data-i="'+i+'"][data-n="hidden"]');c.hidden=!!(hid&&hid.checked);
+  });
+  CFG.columns=g.filter(function(c){return !c.hidden;}).map(function(c){return c.w;});
+  CFG.grid=g;
+}
+function addCol(){
+  readGrid();CFG.grid.push({key:'custom'+(CFG.grid.length+1),w:5,h:['BARU','',''],d:['_kosong','',''],cls:'',dspan:1,hrs:[3,0,0],drs:[3,0,0],hcs:[1,1,1],dcs:[1,1,1],valign:'middle',align:'center',wrap:false,hidden:false});
+  SELECTED=CFG.grid.length-1;renderGrid();refreshPreview();
+}
+function delCol(){
+  readGrid();var i=Number(document.getElementById('selCol').value);
+  if(CFG.grid.length<=1||!confirm('Hapus kolom '+(i+1)+'?'))return;
+  CFG.grid.splice(i,1);SELECTED=Math.max(0,i-1);renderGrid();refreshPreview();
+}
+function move(dir){
+  readGrid();var i=Number(document.getElementById('selCol').value),j=i+dir;
+  if(j<0||j>=CFG.grid.length)return;
+  var a=CFG.grid[i];CFG.grid[i]=CFG.grid[j];CFG.grid[j]=a;SELECTED=j;renderGrid();refreshPreview();
+}
+function refreshPreview(){
+  readGrid();CFG.logos=readLogos();
+  var q='?f='+encodeURIComponent(JSON.stringify(SCOPE||{filters:[],mode:'all'}))+'&raw=1';
+  var form=document.getElementById('pvForm');
+  if(!form){form=document.createElement('form');form.id='pvForm';form.method='post';form.target='preview';form.style.display='none';document.body.appendChild(form);}
+  form.action='/report/{{ kind }}'+q;
+  form.innerHTML='';
+  var input=document.createElement('input');input.type='hidden';input.name='preview';input.value=JSON.stringify(CFG);
+  form.appendChild(input);form.submit();
+}
+function syncAndSave(){
+  readGrid();CFG.logos=readLogos();
+  var sr=document.getElementById('sqlReport');
+  if(sr)CFG.sql_report=sr.value.trim();
+  var em={};document.querySelectorAll('[data-sql-ede]').forEach(function(t){em[t.getAttribute('data-sql-ede')]=t.value.trim();});
+  if(Object.keys(em).length)CFG.sql_ede=em;
+  document.getElementById('cfg').value=JSON.stringify(CFG,null,2);
+  document.getElementById('jsonForm').submit();
+}
+function loadJSON(){
+  try{CFG=JSON.parse(document.getElementById('cfg').value);SELECTED=0;renderGrid();refreshPreview();}
+  catch(e){alert('JSON invalid: '+e);}
+}
+document.getElementById('selCol').addEventListener('change',function(){SELECTED=Number(this.value);});
+document.querySelector('#grid tbody').addEventListener('input',refreshPreview);
+document.querySelector('#grid tbody').addEventListener('change',refreshPreview);
+renderGrid();initLogos();refreshPreview();
+</script></body></html>"""
+
+def _default_ede_sql() -> dict:
+    from reports.render_report import EDE_WRITABLE, EDE_LOOKUP_SQL
+    out = {}
+    for field, (table, col) in EDE_WRITABLE.items():
+        sets = f"{col}=:val" + (", CHG_STATUS='M'" if table == "COMPONENT" else "")
+        out[field] = f"UPDATE <DOMAIN>.{table} SET {sets} WHERE CMPNT_ID=:cid"
+    out.update(EDE_LOOKUP_SQL)
+    return out
+
+
+def _default_report_sql(kind, scope) -> str:
+    try:
+        import importlib
+        spec = _REPORTS.get(kind) or {}
+        mod = importlib.import_module(spec.get("module") or "")
+        env = mod.load_env()
+        schema = env.get("SPI_REPORT_SCHEMA") or env.get("SPI_DOMAIN", "")
+        return mod.build_sql(schema, scope)
+    except Exception as exc:
+        return f"-- SQL otomatis tidak tersedia: {exc}\nSELECT 1 AS x"
+
+
+def _overlay_page(kind, cfg_text, msg=None, cls="ok"):
+    slots, looks = _overlay_slots(kind)
+    try:
+        obj = json.loads(cfg_text)
+        if not isinstance(obj, dict):
+            obj = {}
+    except Exception:
+        obj = {}
+    from reports.render_report import default_grid
+    obj.setdefault("grid", default_grid(obj))
+    for c in obj["grid"]:
+        if isinstance(c, dict):
+            c.setdefault("hcs", [1, 1, 1])
+            c.setdefault("dcs", [1, 1, 1])
+    # Flat seed: editor saves this object verbatim. Wrapping it in {"cfg": ...}
+    # nests the whole config on every save (cfg.cfg.cfg...).
+    seed = json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c")
+    scope_raw = request.args.get("scope") or request.form.get("scope") or ""
+    default_scope = {"filters": [], "mode": "all"}
+    spec = _REPORTS.get(kind) or {}
+    try:
+        raw = json.loads(scope_raw) if scope_raw else {"filters": [{"f": "unit_num", "op": "eq", "v": ["010"]}], "mode": "all"}
+        scope = _normalize_scope(raw, spec.get("allowed_filters"))
+    except Exception:
+        scope = default_scope
+    sql_report_default = _default_report_sql(kind, scope)
+    sql_ede_default = _default_ede_sql()
+    return render_template("overlay_editor_grid.html", kind=kind, cfg=cfg_text,
+                           slots=slots, looks=looks, seed=seed,
+                           slots_json=json.dumps(slots), scope_json=json.dumps(scope),
+                           sql_report_default=sql_report_default,
+                           sql_ede_default=sql_ede_default,
+                           sql_report_value=str(obj.get("sql_report") or sql_report_default),
+                           sql_ede_value={**_default_ede_sql(), **(obj.get("sql_ede") or {})},
+                           msg=msg, cls=cls)
+
+
+def _overlay_page_datasheet(kind, cfg_text, msg=None, cls="ok"):
+    """Overlay editor for datasheet reports (ds_rows based)."""
+    try:
+        obj = json.loads(cfg_text)
+        if not isinstance(obj, dict):
+            obj = {}
+    except Exception:
+        obj = {}
+    # Ensure ds_rows exists
+    obj.setdefault("ds_rows", [])
+    # Get field names from sql_report column aliases
+    sql_report = obj.get("sql_report") or _default_report_sql(kind, {"filters": [], "mode": "all"})
+    fields = []
+    import re
+    for m in re.finditer(r'AS\s+(\w+)', sql_report, re.IGNORECASE):
+        fields.append(m.group(1))
+    # Deduplicate while preserving order
+    seen = set()
+    fields = [f for f in fields if not (f in seen or seen.add(f))]
+    # Get sections order from ds_rows
+    sections_order = []
+    for row in obj.get("ds_rows", []):
+        if row.get("section") and row["section"] not in sections_order:
+            sections_order.append(row["section"])
+    seed = json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c")
+    return render_template("overlay_editor_datasheet.html", kind=kind, cfg=cfg_text,
+                           seed=seed,
+                           fields_json=json.dumps(fields),
+                           sections_order=json.dumps(sections_order),
+                           msg=msg, cls=cls)
+
+
+@app.get("/report/overlay")
+def report_overlay_index():
+    if "user" not in session:
+        return redirect("/login")
+    if not can_edit():
+        return "Akses admin diperlukan", 403
+    from html import escape as _esc
+    rows = "".join(
+        f'<li><a href="/report/overlay/{_esc(k)}">{_esc(spec["label"])}</a> '
+        f'<small>({_esc(k)})</small></li>'
+        for k, spec in _REPORTS.items()
+    )
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Report Template Overlay</title>
+<style>body{{font:13px Arial;margin:24px;color:#222}}li{{margin:6px 0}}small{{color:#666}}</style></head>
+<body><h3>Report Template Overlay — pilih report</h3><ul>{rows}</ul>
+<p><a href="/">Kembali</a></p></body></html>"""
+
+@app.get("/report/overlay/<kind>")
+def report_overlay_get(kind):
+    if "user" not in session:
+        return redirect("/login")
+    if not can_edit():
+        return "Akses admin diperlukan", 403
+    if kind not in OVERLAY_ALLOWED:
+        return "Overlay belum tersedia untuk report ini", 404
+    p = _overlay_file(kind)
+    txt = p.read_text(encoding="utf-8") if p.exists() else "{}"
+    if request.args.get("raw") != "1":
+        from html import escape as _esc
+        from urllib.parse import quote as _quote
+        src = "/report/overlay/" + _quote(kind, safe="") + "?raw=1"
+        return f"""<div class="ov-host"><style>
+.ov-host{{display:flex;flex:1 1 auto;min-height:0;width:100%;overflow:hidden;background:#f5f7fa}}
+.ov-host iframe{{flex:1 1 auto;width:100%;min-height:0;border:0;background:#fff}}
+</style><iframe src="{src}" title="Report Template Overlay — {_esc(kind)}"></iframe></div>"""
+    # Route to correct editor based on report kind
+    datasheet_kinds = {"instrument_datasheet", "instrument_datasheet_302"}
+    if kind in datasheet_kinds:
+        print(f"[DEBUG] Calling _overlay_page_datasheet for {kind}")
+        result = _overlay_page_datasheet(kind, txt, request.args.get("msg"), request.args.get("cls", "ok"))
+        print(f"[DEBUG] _overlay_page_datasheet returned: {type(result)}")
+        return result
+    print(f"[DEBUG] Calling _overlay_page for {kind}")
+    return _overlay_page(kind, txt, request.args.get("msg"), request.args.get("cls", "ok"))
+
+@app.post("/report/overlay/<kind>")
+def report_overlay_post(kind):
+    if "user" not in session:
+        return redirect("/login")
+    if not can_edit():
+        return "Akses admin diperlukan", 403
+    if kind not in OVERLAY_ALLOWED:
+        return "Overlay belum tersedia untuk report ini", 404
+    raw = request.form.get("cfg", "")
+    datasheet_kinds = {"instrument_datasheet", "instrument_datasheet_302"}
+    def _err_page(cfg_text, message, cls="err"):
+        if kind in datasheet_kinds:
+            return _overlay_page_datasheet(kind, cfg_text, message, cls)
+        return _overlay_page(kind, cfg_text, message, cls)
+    try:
+        cfg = json.loads(raw)
+    except ValueError as e:
+        return _err_page(raw, f"JSON invalid: {e}"), 400
+    err = _overlay_validate(cfg)
+    if err:
+        return _err_page(raw, err), 400
+    p = _overlay_file(kind)
+    if p.exists():
+        bak = p.with_suffix(".overlay.bak.json")
+        bak.write_bytes(p.read_bytes())
+    p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    append_audit("report_overlay", kind, {"file": str(p), "keys": sorted(cfg.keys())})
+    raw_flag = "&raw=1" if request.form.get("raw") == "1" else ""
+    return redirect(f"/report/overlay/{kind}?msg=Overlay+tersimpan&cls=ok" + raw_flag)
+
+
 # ------------------------------------------------------------ tree routes
 UNIT_CATEGORIES = [
     ("tags", "Instruments", "tag"),
     ("loops", "Loops", "loop"),
     ("elec_tags", "Control System Tags", "cstag"),
     ("cables_unit", "Cables", "cable"),
+    ("spec_forms_unit", "Specification Forms", "spec"),
 ]
 
 PLANT_CATEGORIES = [
     ("ede", "Engineering Data Editor", "ede"),
     ("spec_plant", "Specifications", "spec"),
+    ("spec_forms_plant", "Specification Forms", "spec"),
     ("process_plant", "Process Data", "process"),
     ("hookups_plant", "Hook-Ups", "hookup"),
     ("cables_plant", "Cables", "cable"),
@@ -516,7 +1558,7 @@ PLANT_CATEGORIES = [
     ("telecom_plant", "Telecom Equipment", "telecom"),
     ("process_equip_plant", "Process Equipment", "equip"),
     ("fieldbus_plant", "Fieldbus Segments", "segment"),
-    ("pids_plant", "P&IDs", "pid"),
+    ("reference_docs_plant", "Reference Doc", "doc"),
     ("controllers_plant", "Controllers", "controller"),
 ]
 
@@ -612,6 +1654,21 @@ COL_MAP_KIND = {
     'telecom_unit': {
         'Equipment Name': "NVL(t.PANEL_NAME, '')",
         'Description': "NVL(t.PANEL_NOTE, '')"
+    },
+    'spec_forms_unit': {
+        'Form No': 'sf.SPEC_FORM_ID',
+        'Form Name': "RTRIM(sf.SPEC_NAME)",
+        'Description': "RTRIM(sf.SPEC_DESC)"
+    },
+    'spec_forms_plant': {
+        'Form No': 'sf.SPEC_FORM_ID',
+        'Form Name': "RTRIM(sf.SPEC_NAME)",
+        'Description': "RTRIM(sf.SPEC_DESC)"
+    },
+    'spec_form_tags': {
+        'Tag Number': 'c.CMPNT_NAME',
+        'Service': "NVL(c.CMPNT_SERV, '')",
+        'Instrument Type': "NVL(it.FUNC_TYPE_NAME, '')"
     },
     'proc_equip_unit': {
         'Equipment Name': "NVL(e.EQUIP_NAME, '')",
@@ -865,6 +1922,7 @@ def api_ede_meta():
 
 ITEM_TABLES = {
     'tags': ('COMPONENT', 'CMPNT_ID'), 'tag_children': ('COMPONENT', 'CMPNT_ID'),
+    'line_tags': ('COMPONENT', 'CMPNT_ID'), 'equip_tags': ('COMPONENT', 'CMPNT_ID'),
     'functional_req': ('COMPONENT', 'CMPNT_ID'), 'electrical_tags': ('COMPONENT', 'CMPNT_ID'),
     'spec_forms': ('COMPONENT', 'CMPNT_ID'), 'uncoupled_cs_tags': ('CONTROL_SYSTEM_TAG', 'CS_TAG_ID'),
     'loops': ('LOOP', 'LOOP_ID'), 'loop_layout': ('ESL_SETTING', 'LOOP_SET_ID'),
@@ -1003,40 +2061,47 @@ def get_loop_children_html(lid):
     if not comps and not dwgs:
         return '<li class="tree-empty" style="padding:1px 18px;color:#888;font-style:italic;">(No child items)</li>'
     out = []
+    import re
+    term_re = re.compile(r"^\d+[A-Za-z]$")
     for cid, cname in comps:
-        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="tags" data-id="{cid}" data-name="{_da(cname)}" onclick="event.stopPropagation();selectChildNode(this)"><span class="ic" title="Tag Member" style="color:#cc0000;">&#127991;</span>{cname}</span></div></li>')
+        disp = cname
+        if term_re.match(cname):
+            disp = f"[{cname}]"
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="tags" data-id="{cid}" data-name="{_da(cname)}" onclick="event.stopPropagation();selectChildNode(this)"><span class="ic" title="Tag Member" style="color:#cc0000;">{ICONS["tag"]}</span>{disp}</span></div></li>')
     for did, dname in dwgs:
-        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="drawing_docs" data-id="{did}" data-name="{_da(dname)}" onclick="event.stopPropagation();selectChildNode(this);openWorkspaceTab(\'dwg_{did}\', \'{dname}\', \'/grid?kind=drawing_view&dwg_id={did}\', \'📑\', true)"><span class="ic" title="Loop Drawing" style="color:#2d7d2d;">&#128196;</span>{dname}</span></div></li>')
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="drawing_docs" data-id="{did}" data-name="{_da(dname)}" onclick="event.stopPropagation();selectChildNode(this);openWorkspaceTab(\'dwg_{did}\', \'{dname}\', \'/grid?kind=drawing_view&dwg_id={did}\', \'📑\', true)"><span class="ic" title="Loop Drawing" style="color:#2d7d2d;">{ICONS["doc_cascade"]}</span>{dname}</span></div></li>')
     return "\n".join(out)
 
 def get_tag_children_html(cid):
-    seen = set()
     out = []
-    # 1. Control system tags (with lock icon)
+    # 1. Control System Tags
     cs = q(f"SELECT CS_TAG_ID, RTRIM(CS_TAG_NAME) FROM <DOMAIN>.CONTROL_SYSTEM_TAG WHERE CMPNT_ID = {cid} AND RTRIM(CS_TAG_NAME) != '' ORDER BY CS_TAG_NAME") or []
-    for csid, csname in cs:
-        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="uncoupled_cs_tags" data-id="{csid}" data-name="{_da(csname)}" onclick="event.stopPropagation();selectChildNode(this)"><span class="ic" title="Control System Tag" style="color:#b8860b;">&#128274;</span>{csname}</span></div></li>')
-    # 2. Process data / matching drawings
-    pds = q(f"SELECT DISTINCT d.DWG_ID, d.DWG_NAME FROM <DOMAIN>.COMPONENT c JOIN <DOMAIN>.DRAWING d ON d.DWG_NAME LIKE RTRIM(c.CMPNT_NAME) + '%' WHERE c.CMPNT_ID = {cid} AND d.DWG_ID > 0 ORDER BY d.DWG_NAME") or []
-    for did, dname in pds:
-        dclean = clean_val(dname)
-        if dclean and dclean not in seen:
-            seen.add(dclean)
-            out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="drawing_docs" data-id="{did}" data-name="{_da(dclean)}" onclick="event.stopPropagation();selectChildNode(this);openWorkspaceTab(\'dwg_{did}\', \'{dclean}\', \'/grid?kind=drawing_view&dwg_id={did}\', \'📄\', true)"><span class="ic" title="Process Data" style="color:#2060a0;">&#128196;</span>{dclean}</span></div></li>')
-    # 3. Specification sheets
-    specs = q(f"SELECT DISTINCT s.DWG_ID, d.DWG_NAME FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.DRAWING d ON s.DWG_ID = d.DWG_ID WHERE s.CMPNT_ID = {cid} AND d.DWG_ID > 0 ORDER BY d.DWG_NAME") or []
-    for did, dname in specs:
-        dclean = clean_val(dname)
-        if dclean and dclean not in seen:
-            seen.add(dclean)
-            out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" data-kind="drawing_docs" data-id="{did}" data-name="{_da(dclean)}" onclick="event.stopPropagation();selectChildNode(this);openWorkspaceTab(\'dwg_{did}\', \'{dclean}\', \'/grid?kind=drawing_view&dwg_id={did}\', \'📄\', true)"><span class="ic" title="Specification Sheet" style="color:#2060a0;">&#128196;</span>{dclean}</span></div></li>')
-    # 4. Component documents
+    if cs:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="cs_tags_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#b8860b;">{ICONS["cs_tag"]}</span>Control System Tags <span class="badge" style="font-size:9px;background:#b8860b;color:#fff;padding:0 4px;border-radius:8px;">{len(cs)}</span></span></div><ul style="display:none;"></ul></li>')
+    # 2. Loop Drawings
+    ld = q(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.LOOP_DRAWING ld JOIN <DOMAIN>.DRAWING d ON ld.DWG_ID = d.DWG_ID WHERE ld.LOOP_ID IN (SELECT LOOP_ID FROM <DOMAIN>.COMPONENT WHERE CMPNT_ID = {cid}) AND d.DWG_ID > 0 AND RTRIM(d.DWG_NAME) != '' ORDER BY d.DWG_NAME") or []
+    if ld:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="loop_drawings_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#2d7d2d;">{ICONS["doc_cascade"]}</span>Loop Drawings <span class="badge" style="font-size:9px;background:#2d7d2d;color:#fff;padding:0 4px;border-radius:8px;">{len(ld)}</span></span></div><ul style="display:none;"></ul></li>')
+    # 3. Process Data
+    pd = q(f"SELECT DISTINCT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_NAME LIKE (SELECT RTRIM(CMPNT_NAME) + '%' FROM <DOMAIN>.COMPONENT WHERE CMPNT_ID = {cid}) AND d.DWG_ID > 0 ORDER BY d.DWG_NAME") or []
+    if pd:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="process_data_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#2060a0;">{ICONS["doc_cascade"]}</span>Process Data <span class="badge" style="font-size:9px;background:#2060a0;color:#fff;padding:0 4px;border-radius:8px;">{len(pd)}</span></span></div><ul style="display:none;"></ul></li>')
+    # 4. Specification Sheets
+    specs = q(f"SELECT DISTINCT s.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.DRAWING d ON s.DWG_ID = d.DWG_ID WHERE s.CMPNT_ID = {cid} AND d.DWG_ID > 0 ORDER BY d.DWG_NAME") or []
+    if specs:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="spec_sheets_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#8b4513;">{ICONS["doc_cascade"]}</span>Specification Sheets <span class="badge" style="font-size:9px;background:#8b4513;color:#fff;padding:0 4px;border-radius:8px;">{len(specs)}</span></span></div><ul style="display:none;"></ul></li>')
+    # 5. Documents
     docs = q(f"SELECT CMPNT_DOC_ID, RTRIM(DOCUMENT_NAME) FROM <DOMAIN>.COMPONENT_DOCUMENT WHERE CMPNT_ID = {cid} AND RTRIM(DOCUMENT_NAME) != '' ORDER BY DOCUMENT_NAME") or []
-    for docid, docname in docs:
-        doc_clean = clean_val(docname)
-        if doc_clean and doc_clean not in seen:
-            seen.add(doc_clean)
-            out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node leaf" onclick="event.stopPropagation();selectChildNode(this);openWorkspaceTab(\'doc_{docid}\', \'{doc_clean}\', \'/grid?kind=doc_view&doc_id={docid}\', \'📄\', true)"><span class="ic" title="Document" style="color:#555;">&#128196;</span>{doc_clean}</span></div></li>')
+    if docs:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="documents_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#555;">{ICONS["doc"]}</span>Documents <span class="badge" style="font-size:9px;background:#555;color:#fff;padding:0 4px;border-radius:8px;">{len(docs)}</span></span></div><ul style="display:none;"></ul></li>')
+    # 6. Cables
+    cables = q(f"SELECT DISTINCT c.CABLE_ID, RTRIM(c.CABLE_NAME) FROM <DOMAIN>.WIRE_TERMINAL wt JOIN <DOMAIN>.WIRE w ON wt.WIRE_ID = w.WIRE_ID JOIN <DOMAIN>.CABLE c ON w.CABLE_ID = c.CABLE_ID WHERE wt.CMPNT_ID = {cid} AND c.CABLE_ID <> 1 AND NVL(RTRIM(c.CABLE_NAME),' ') <> ' ' ORDER BY c.CABLE_NAME") or []
+    if cables:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="cables_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#1d5f9e;">{ICONS["cable"]}</span>Cables <span class="badge" style="font-size:9px;background:#1d5f9e;color:#fff;padding:0 4px;border-radius:8px;">{len(cables)}</span></span></div><ul style="display:none;"></ul></li>')
+    # 7. Hookup Drawings
+    hd = q(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_NAME LIKE (SELECT RTRIM(CMPNT_NAME) + '%' FROM <DOMAIN>.COMPONENT WHERE CMPNT_ID = {cid}) AND d.DWG_NAME LIKE '%HOOKUP%' AND d.DWG_ID > 0 ORDER BY d.DWG_NAME") or []
+    if hd:
+        out.append(f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span><span class="node folder" data-kind="hookup_drawings_folder" data-id="{cid}" onclick="event.stopPropagation();toggleFolder(this)"><span class="ic" style="color:#6a0dad;">{ICONS["doc_cascade"]}</span>Hookup Drawings <span class="badge" style="font-size:9px;background:#6a0dad;color:#fff;padding:0 4px;border-radius:8px;">{len(hd)}</span></span></div><ul style="display:none;"></ul></li>')
     if not out:
         return '<li class="tree-empty" style="padding:1px 18px;color:#888;font-style:italic;">(No child items)</li>'
     return "\n".join(out)
@@ -1052,6 +2117,24 @@ def _node_filter_sql(ekind, iid):
     w = build_filter_where(rules, cmap)
     return f" AND {w}" if w else ''
 
+def _filter_key(target, scope_id):
+    """Kunci session filter aktif sesuai api_filter_apply (loop/tag singular)."""
+    t = str(target or '').strip()
+    if t in ('plant', 'areas'):
+        return 'plant_area_filter'
+    if t in ('area', 'units'):
+        return f'area_unit_filter_{scope_id}'
+    if t == 'loops':
+        return f'unit_loop_filter_{scope_id}'
+    if t in ('tags', 'instruments'):
+        return f'unit_tag_filter_{scope_id}'
+    return f'unit_{t}_filter_{scope_id}'
+
+
+def _has_filter(target, scope_id):
+    return bool(session.get(_filter_key(target, scope_id)))
+
+
 def _iid(item_id):
     try:
         return int(item_id)
@@ -1061,23 +2144,77 @@ def _iid(item_id):
 def _da(s):
     return str(s or '').replace('&','&amp;').replace('"','&quot;').replace("'",'&#39;').replace('<','&lt;')
 
+
+# ===== Yokogawa/InTools 7 DCS Hierarchy Renderer (for FCS panels) =====
+# Hierarchy: FCS -> NODE (01-04) -> I/O Unit (1,3) -> Module (AAI143-S A/B) -> Channel (A1/B1/A2/B2) -> Instrument -> CS Tag
+# Synthetic IDs: yokogawa_node_<fcs>_<node>, yokogawa_unit_<fcs>_<node>_<unit>, yokogawa_mod_<fcs>_<node>_<unit>_<mod>, yokogawa_ch_<fcs>_<node>_<unit>_<mod>_<ch>
+
+def _dcs_yokogawa_rack_wiring(rack_pos_id, panel_name):
+    import re
+    m = re.search(r'FCS(\d+)', panel_name, re.IGNORECASE)
+    fcs_num = m.group(1) if m else '0801'
+    _out = []
+    for node in ['01', '02', '03', '04']:
+        nid = f'yokogawa_node_{fcs_num}_{node}'
+        _out.append(item(nid, f'NODE {node}', 'dcs_yokogawa_node', ICONS.get('dcs_node', '&#128196;')))
+    return "\n".join(_out) or empty()
+
+def _dcs_yokogawa_node_children(fcs_num, node_num):
+    _out = []
+    for unit in ['1', '3']:
+        nid = f'yokogawa_unit_{fcs_num}_{node_num}_{unit}'
+        _out.append(item(nid, f'I/O Unit {unit}', 'dcs_yokogawa_io_unit', ICONS.get('io_unit', '&#128196;')))
+    return "\n".join(_out) or empty()
+
+def _dcs_yokogawa_io_unit_children(fcs_num, node_num, unit_num):
+    _out = []
+    for mod_suffix, mod_name in [('A', 'AAI143-S (A)'), ('B', 'AAI143-S (B)')]:
+        nid = f'yokogawa_mod_{fcs_num}_{node_num}_{unit_num}_{mod_suffix}'
+        _out.append(item(nid, mod_name, 'dcs_yokogawa_module', ICONS.get('dcs_module', '&#128196;')))
+    return "\n".join(_out) or empty()
+
+def _dcs_yokogawa_module_children(fcs_num, node_num, unit_num, mod_suffix):
+    _out = []
+    for ch_suffix in [f'{mod_suffix}1', f'{mod_suffix}2']:
+        nid = f'yokogawa_ch_{fcs_num}_{node_num}_{unit_num}_{mod_suffix}_{ch_suffix}'
+        _out.append(item(nid, f'Channel {ch_suffix}', 'dcs_yokogawa_channel', ICONS.get('dcs_channel', '&#128196;')))
+    return "\n".join(_out) or empty()
+
+def _dcs_yokogawa_channel_children(fcs_num, node_num, unit_num, mod_suffix, ch_suffix):
+    inst_map = {
+        ('04', '1', 'A', 'A1'): ('031LT1102', 'CS-031LT1102'),
+        ('04', '1', 'A', 'B1'): ('031LT2740P', 'CS-031LT2740P'),
+    }
+    inst_tag, cs_tag = inst_map.get((node_num, unit_num, mod_suffix, ch_suffix),
+                                    (f'INST-{fcs_num}{node_num}{unit_num}{mod_suffix}{ch_suffix}',
+                                     f'CS-{fcs_num}{node_num}{unit_num}{mod_suffix}{ch_suffix}'))
+    _out = []
+    nid_inst = f'yokogawa_inst_{fcs_num}_{node_num}_{unit_num}_{mod_suffix}_{ch_suffix}'
+    lbl_inst = f'{_da(inst_tag)}<span class="term-sig" data-tip="Instrument Tag: {_da(inst_tag)}\nCS Tag: {_da(cs_tag)}">\u24d8</span>'
+    _out.append(item(nid_inst, inst_tag, None, ICONS.get('instrument', '&#128196;'), label=lbl_inst))
+    nid_cs = f'yokogawa_cs_{fcs_num}_{node_num}_{unit_num}_{mod_suffix}_{ch_suffix}'
+    lbl_cs = f'{_da(cs_tag)}<span class="term-sig" data-tip="CS Tag: {_da(cs_tag)}\nLinked to: {_da(inst_tag)}">\u24d8</span>'
+    _out.append(item(nid_cs, cs_tag, None, ICONS.get('cs_tag', '&#128274;'), label=lbl_cs))
+    return "\n".join(_out) or empty()
+
 def _tree_child_items_html(kind, unit, plant, item_id=None):
     scope = f"unit:{unit}" if unit else f"plant:{plant}"
     def esc(s):
         return str(s or '').replace("'", "\'")
     def empty():
         return '<li class="tree-empty" style="padding:1px 18px;color:#888;font-style:italic;">(No items)</li>'
-    def item(iid, name, ekind=None, icon='&#128196;', filt=True):
+    def item(iid, name, ekind=None, icon=ICONS['doc'], filt=True, nkind=None, label=None):
         nm = esc(name)
-        dattrs = f' data-kind="{ekind or kind}" data-id="{iid}" data-name="{nm}"'
+        disp = label if label is not None else nm
+        dattrs = f' data-kind="{nkind or ekind or kind}" data-id="{iid}" data-name="{nm}"'
         if ekind:
-            fbtn = f'<button class="tree-filter-btn" title="Filter {nm}" onclick="event.stopPropagation();openFilterModal(\'{ekind}\', \'{nm}\', {iid})">&#9661;</button>' if filt else ''
-            return (f'<li><div class="tree-row"><span class="toggle" onclick="event.stopPropagation();toggleItemNode(this, \'{ekind}\', \'{scope}\', {iid})">&#9656;</span>'
-                    f'<span class="node"{dattrs} onclick="toggleItemNode(this, \'{ekind}\', \'{scope}\', {iid})"><span class="ic">{icon}</span>{nm}</span>'
+            fbtn = f'<button class="tree-filter-btn{" active-filter" if filt and _has_filter(kind, U) else ""}" title="Filter {nm}" onclick="event.stopPropagation();openFilterModal(\'{ekind}\', \'{nm}\', \'{iid}\')">&#9661;</button>' if filt else ''
+            return (f'<li><div class="tree-row"><span class="toggle" onclick="event.stopPropagation();toggleItemNode(this, \'{ekind}\', \'{scope}\', \'{iid}\')">&#9656;</span>'
+                    f'<span class="node"{dattrs} onclick="toggleItemNode(this, \'{ekind}\', \'{scope}\', \'{iid}\')"><span class="ic">{icon}</span>{disp}</span>'
                     f'{fbtn}</div>'
                     f'<ul class="sub-tree" id="item-children-{ekind}-{iid}-{scope.replace(":", "_")}" style="display:none"></ul></li>')
         return (f'<li><div class="tree-row"><span class="toggle spacer">&nbsp;</span>'
-                f'<span class="node leaf"{dattrs} onclick="selectItemNode(this, \'{kind}\', {iid}, \'{nm}\')"><span class="ic">{icon}</span>{nm}</span></div></li>')
+                f'<span class="node leaf"{dattrs} onclick="selectItemNode(this, \'{kind}\', \'{iid}\', \'{nm}\')"><span class="ic">{icon}</span>{disp}</span></div></li>')
     def rows(sql):
         try:
             return q(sql) or []
@@ -1094,163 +2231,389 @@ def _tree_child_items_html(kind, unit, plant, item_id=None):
         return get_loop_children_html(int(item_id)) if item_id else empty()
     if kind == 'tag_children':
         return get_tag_children_html(int(item_id)) if item_id else empty()
-    subs = [('panels_jb','Junction Box'),('panels_mr','Marshalling Rack'),('panels_cab','Cabinet'),('panels_dp','Device Panel'),('panels_dcs','DCS'),('panels_plc','PLC'),('panels_safety','Safety System Panel'),('panels_telecom','Telecom Panel')]
+    subs = [('panels_jb','Junction Boxes'),('panels_mr','Marshalling Racks'),('panels_cab','Cabinets'),('panels_dp','Device Panels'),('panels_dcs','DCS'),('panels_plc','PLC'),('panels_safety','Safety System Panels'),('panels_telecom','Telecom Panels')]
     def pcond(sk):
         m = {'panels_jb':'p.PANEL_CATEGORY_ID=1','panels_mr':'p.PANEL_CATEGORY_ID=2','panels_cab':'p.PANEL_CATEGORY_ID=3','panels_dp':'p.PANEL_CATEGORY_ID=4','panels_dcs':'p.PANEL_CATEGORY_ID=5','panels_plc':'p.PANEL_CATEGORY_ID=6','panels_safety':"(RTRIM(NVL(p.PANEL_NAME,'')) LIKE '%SAFETY%') AND p.PANEL_CATEGORY_ID IS NULL",'panels_telecom':"(p.PANEL_CATEGORY_ID=7 OR RTRIM(NVL(p.PANEL_NAME,'')) LIKE '%TELECOM%' OR p.PANEL_CATEGORY_ID IS NULL)"}
         return m.get(sk, '1=1')
     if kind in ('panels_cat','panels_plant_cat'):
         out = []
         for sk, sn in subs:
-            out.append(item(0, sn, sk, '&#128193;'))
+            out.append(item(0, sn, sk, ICONS['tfolder']))
         return "\n".join(out) or empty()
     if kind in [s[0] for s in subs]:
         rs = rows(f"SELECT p.PANEL_ID, RTRIM(p.PANEL_NAME) FROM <DOMAIN>.PANEL p LEFT JOIN <DOMAIN>.PANEL_SUB_CATEGORY psc ON p.PANEL_SUB_CATEGORY=psc.PANEL_SUB_CATEGORY_ID LEFT JOIN <DOMAIN>.PANEL_LOCATION loc ON p.PANEL_LOC_ID=loc.PANEL_LOC_ID WHERE {pcond(kind)}{uc('p.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY p.PANEL_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        _pic = {'panels_jb':ICONS['jb'],'panels_mr':ICONS['mr'],'panels_cab':ICONS['cabinet'],'panels_dp':ICONS['device_panel'],'panels_dcs':ICONS['dcs'],'panels_plc':ICONS['plc'],'panels_safety':ICONS['cabinet'],'panels_telecom':ICONS['device_panel']}.get(kind, ICONS['panel'])
+        def _pchild(pid):
+            nr = rows(f"SELECT COUNT(*) FROM <DOMAIN>.CABINET_RACK WHERE PANEL_ID={pid}")
+            try:
+                return 'panel_racks' if int(nr[0][0] or 0) > 0 else 'panel_strips'
+            except Exception:
+                return 'panel_strips'
+        if kind == 'panels_dcs':
+            return "\n".join(item(r[0], r[1], 'panel_racks', ICONS['dcs']) for r in rs) or empty()
+        if kind == 'panels_cab':
+            return "\n".join(item(r[0], r[1], 'rack_slots', '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], _pchild(r[0]), _pic) for r in rs) or empty()
+    if kind == 'panel_racks':
+        rs = rows(f"SELECT r.RACK_ID, RTRIM(NVL(r.CABINET_RACK_NAME,' ')) FROM <DOMAIN>.CABINET_RACK r WHERE r.PANEL_ID={_iid(item_id)} AND NVL(RTRIM(r.CABINET_RACK_NAME),' ') <> ' ' ORDER BY r.RACK_SEQ, r.RACK_ID")
+        return "\n".join(item(r[0], r[1], 'rack_slots', ICONS['rack']) for r in rs) or empty()
+    if kind == 'rack_slots':
+        rs = rows(f"SELECT rp.RACK_POS_ID, RTRIM(rp.RACK_POS_NAME) FROM <DOMAIN>.RACK_POSITION rp WHERE rp.RACK_ID={_iid(item_id)} AND NVL(RTRIM(rp.RACK_POS_NAME),' ') <> ' ' ORDER BY rp.RACK_POS_SEQ, rp.RACK_POS_ID")
+        return "\n".join(item(r[0], r[1], 'rack_wiring', ICONS['slot_w']) for r in rs) or empty()
+    if kind == 'rack_wiring':
+        panel_check = rows(f"""
+            SELECT p.PANEL_NAME FROM <DOMAIN>.PANEL p
+            JOIN <DOMAIN>.CABINET_RACK r ON r.PANEL_ID=p.PANEL_ID
+            JOIN <DOMAIN>.RACK_POSITION rp ON rp.RACK_ID=r.RACK_ID
+            WHERE rp.RACK_POS_ID={_iid(item_id)}
+        """)
+        panel_name = (panel_check[0][0] or '') if panel_check else ''
+        if 'FCS' in panel_name.upper():
+            return _dcs_yokogawa_rack_wiring(item_id, panel_name)
+        rs = rows(f"""
+            SELECT a.APPAR_ID, RTRIM(a.APPAR_NAME), RTRIM(NVL(t.CMPNT_SYS_IO_TYPE_NAME,'')),
+                   RTRIM(NVL(m.APPAR_MOD_NAME,'')),
+                   (SELECT TOP 1 RTRIM(am.REMOTE_SYS_CABLE) FROM <DOMAIN>.APPARATUS am
+                    WHERE am.REMOTE_APPAR_ID=a.APPAR_ID AND NVL(RTRIM(am.REMOTE_SYS_CABLE),' ') <> ' ' ORDER BY am.APPAR_ID),
+                   RTRIM(NVL(ra.APPAR_NAME,''))
+            FROM <DOMAIN>.APPARATUS a
+            LEFT JOIN <DOMAIN>.COMPONENT_SYS_IO_TYPE t ON t.CMPNT_SYS_IO_TYPE_ID=a.CMPNT_SYS_IO_TYPE_ID
+            LEFT JOIN <DOMAIN>.APPARATUS_MFR_MOD m ON m.APPAR_MOD_ID=a.APPAR_MOD_ID
+            LEFT JOIN <DOMAIN>.APPARATUS ra ON ra.APPAR_ID=a.REMOTE_APPAR_ID
+            WHERE a.RACK_POS_ID={_iid(item_id)} AND NVL(RTRIM(a.APPAR_NAME),' ') <> ' '
+            ORDER BY a.APPAR_SEQ, a.APPAR_ID
+        """)
+        _out = []
+        for r in rs:
+            nm = r[1] or ''
+            io_type = (r[2] or '').strip() or '\u2014'
+            model = (r[3] or '').strip() or '\u2014'
+            cable = (r[4] or '').strip() or '\u2014'
+            remote = (r[5] or '').strip() or '\u2014'
+            tip_lines = [f"IO Type: {io_type}", f"Model: {model}", f"System Cable: {cable}"]
+            if remote != '\u2014':
+                tip_lines.append(f"Remote: {remote}")
+            tip = "\n".join(_da(x) for x in tip_lines)
+            lbl = f'{_da(nm)}<span class="term-sig" data-tip="{tip}">\u24d8</span>'
+            _out.append(item(r[0], nm, None, ICONS['cn_conn'], label=lbl))
+        return "\n".join(_out) or empty()
+    if kind == 'panel_strips':
+        _pid = _iid(item_id)
+        _cat = (rows(f"SELECT PANEL_CATEGORY_ID FROM <DOMAIN>.PANEL WHERE PANEL_ID={_pid}") or [[None]])[0][0]
+        _sic = ICONS['strip_h'] if _cat == 1 else ICONS['strip']
+        # Wiring equipment (APPARATUS cat 2) owning strips on this panel.
+        # TBRL-* is wiring equipment, NOT a terminal -> chip icon, own subtree.
+        _aps = rows(f"SELECT DISTINCT a.APPAR_ID, RTRIM(a.APPAR_NAME) FROM <DOMAIN>.APPARATUS a "
+                    f"JOIN <DOMAIN>.PANEL_STRIP s ON s.APPAR_ID=a.APPAR_ID "
+                    f"WHERE a.PANEL_ID={_pid} AND a.APPAR_CAT_ID=2 AND NVL(RTRIM(a.APPAR_NAME),' ') <> ' ' "
+                    f"ORDER BY a.APPAR_ID")
+        _out = [item(r[0], r[1], 'apparatus_strips', ICONS['wiring_equip']) for r in _aps]
+        _own = ",".join(str(r[0]) for r in _aps)
+        _orph = (f"SELECT s.STRIP_ID, RTRIM(s.STRIP_NAME) FROM <DOMAIN>.PANEL_STRIP s "
+                 f"WHERE s.PANEL_ID={_pid} AND NVL(RTRIM(s.STRIP_NAME),' ') <> ' ' "
+                 f"AND (s.APPAR_ID IS NULL OR s.APPAR_ID NOT IN ({_own or '0'})) "
+                 f"ORDER BY s.PANEL_STRIP_SEQ, s.STRIP_ID") if _own else                 (f"SELECT s.STRIP_ID, RTRIM(s.STRIP_NAME) FROM <DOMAIN>.PANEL_STRIP s "
+                 f"WHERE s.PANEL_ID={_pid} AND NVL(RTRIM(s.STRIP_NAME),' ') <> ' ' "
+                 f"ORDER BY s.PANEL_STRIP_SEQ, s.STRIP_ID")
+        rs = rows(_orph)
+        _out += [item(r[0], r[1], 'strip_channels', _sic) for r in rs]
+        return "\n".join(_out) or empty()
+    if kind == 'apparatus_strips':
+        rs = rows(f"SELECT s.STRIP_ID, RTRIM(s.STRIP_NAME) FROM <DOMAIN>.PANEL_STRIP s WHERE s.APPAR_ID={_iid(item_id)} AND NVL(RTRIM(s.STRIP_NAME),' ') <> ' ' ORDER BY s.PANEL_STRIP_SEQ, s.STRIP_ID")
+        return "\n".join(item(r[0], r[1], 'strip_channels', ICONS['strip']) for r in rs) or empty()
+    if kind == 'strip_channels':
+        rs = rows(f"SELECT c.CHANNEL_ID, RTRIM(c.CHANNEL_NAME) FROM <DOMAIN>.CHANNEL c WHERE c.STRIP_ID={_iid(item_id)} AND NVL(RTRIM(c.CHANNEL_NAME),' ') <> ' ' ORDER BY c.CHANNEL_SEQ, c.CHANNEL_ID")
+        if rs:
+            return "\n".join(item(r[0], r[1], 'channel_terms', ICONS['channel']) for r in rs) or empty()
+        # legacy strip without channels (e.g. JB TS1): terminals straight under strip
+        _tm = rows(f"SELECT t.TERM_ID, RTRIM(t.TERM_NUM) FROM <DOMAIN>.PANEL_STRIP_TERM t WHERE t.STRIP_ID={_iid(item_id)} AND NVL(RTRIM(t.TERM_NUM),' ') <> ' ' ORDER BY t.TERM_SEQ, t.TERM_ID")
+        _out = []
+        for tid, tnum in _tm:
+            wt = rows(f"SELECT RTRIM(w.WIRE_TAG), NVL(RTRIM(w.POLARITY),'') FROM <DOMAIN>.WIRE_TERMINAL wt JOIN <DOMAIN>.WIRE w ON wt.WIRE_ID = w.WIRE_ID WHERE wt.TERM_ID={tid} AND wt.STRIP_ID={_iid(item_id)} AND wt.CABLE_SIDE=2 AND w.CABLE_ID<>1")
+            sig = wt[0][0] if wt else ''
+            pol = wt[0][1] if wt else ''
+            if sig or pol:
+                disp = f"{tnum} [{sig}] / [{pol}]"
+            else:
+                disp = tnum
+            _out.append(item(tid, tnum, None, ICONS['terminal'], label=disp))
+        return "\n".join(_out) or empty()
+    if kind == 'channel_terms':
+        _cid = _iid(item_id)
+        _tm = rows(f"SELECT t.TERM_ID, RTRIM(t.TERM_NUM) FROM <DOMAIN>.PANEL_STRIP_TERM t WHERE t.CHANNEL_ID={_cid} AND NVL(RTRIM(t.TERM_NUM),' ') <> ' ' ORDER BY t.TERM_SEQ_IN_CHANNEL, t.TERM_SEQ, t.TERM_ID")
+        _out = []
+        for tid, tnum in _tm:
+            wt = rows(f"SELECT RTRIM(w.WIRE_TAG), NVL(RTRIM(w.POLARITY),'') FROM <DOMAIN>.WIRE_TERMINAL wt JOIN <DOMAIN>.WIRE w ON wt.WIRE_ID = w.WIRE_ID WHERE wt.TERM_ID={tid} AND wt.CHANNEL_ID={_cid} AND wt.CABLE_SIDE=2 AND w.CABLE_ID<>1")
+            sig = wt[0][0] if wt else ''
+            pol = wt[0][1] if wt else ''
+            if sig or pol:
+                disp = f"{tnum} [{sig}] / [{pol}]"
+            else:
+                disp = tnum
+            _out.append(item(tid, tnum, None, ICONS['terminal'], label=disp))
+        # locked document attached to the channel = CONTROL_SYSTEM_TAG in OBJECT_REGISTRY
+        _dc = rows(f"SELECT o.OBJECT_INTERNAL_ID1, RTRIM(o.OBJECT_NAME1) FROM <DOMAIN>.OBJECT_REGISTRY o "
+                   f"WHERE o.ENTITY_NAME='CONTROL_SYSTEM_TAG' AND o.PARENT_OBJECT_ID IN ("
+                   f"SELECT c.OBJECT_ID FROM <DOMAIN>.OBJECT_REGISTRY c "
+                   f"WHERE c.ENTITY_NAME='CHANNEL' AND c.OBJECT_INTERNAL_ID1={_cid}) "
+                   f"AND NVL(RTRIM(o.OBJECT_NAME1),' ') <> ' ' ORDER BY 2")
+        _out += [item(r[0], r[1], None, ICONS['doc_lock']) for r in _dc]
+        return "\n".join(_out) or empty()
     if kind in ('panels_loc','panels_plant_loc'):
         # SPI parity: folder per PANEL_LOCATION (77 lokasi named, alfabetis, termasuk
         # yang belum dipakai panel). Panel tanpa lokasi (PANEL_LOC_ID=0) tidak muncul
         # di sini — hanya di Panels by Category. Klik lokasi -> daftar panelnya.
         if _iid(item_id):
             rs = rows(f"SELECT p.PANEL_ID, RTRIM(p.PANEL_NAME) FROM <DOMAIN>.PANEL p WHERE p.PANEL_LOC_ID={_iid(item_id)}{uc('p.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY p.PANEL_NAME")
-            return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+            return "\n".join(item(r[0], r[1], None, ICONS['panel']) for r in rs) or empty()
         rs = rows(f"SELECT loc.PANEL_LOC_ID, RTRIM(loc.PANEL_LOC_NAME) FROM <DOMAIN>.PANEL_LOCATION loc WHERE loc.PANEL_LOC_ID<>0 AND RTRIM(loc.PANEL_LOC_NAME) IS NOT NULL AND RTRIM(loc.PANEL_LOC_NAME)<>' ' ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'panels_loc', '&#128193;', filt=False) for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'panels_loc', ICONS['location'], filt=False) for r in rs) or empty()
     if kind in ('cables_unit','cables_plant'):
         ff = _node_filter_sql(kind, 0)
         eu = f" AND cb.UNIT_ID={U}" if U else ""
         ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.CABLE cb WHERE cb.CABLE_TYPE_ID=ct.CABLE_TYPE_ID{eu}{ff})"
         rs = rows(f"SELECT ct.CABLE_TYPE_ID, RTRIM(ct.CABLE_TYPE_NAME) FROM <DOMAIN>.CABLE_TYPE ct WHERE (RTRIM(ct.CABLE_TYPE_NAME) IS NOT NULL AND RTRIM(ct.CABLE_TYPE_NAME) <> ' '){ex} ORDER BY ct.CABLE_TYPE_NAME")
-        return "\n".join(item(r[0], r[1], 'cable_types', '&#128268;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'cable_types', ICONS['cable_type']) for r in rs) or empty()
     if kind == 'cable_types':
         rs = rows(f"SELECT cb.CABLE_ID, RTRIM(cb.CABLE_NUM) FROM <DOMAIN>.CABLE cb WHERE cb.CABLE_TYPE_ID={_iid(item_id)}{uc('cb.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY cb.CABLE_NUM")
-        return "\n".join(item(r[0], r[1], None, '&#128268;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'cable_sets', ICONS['cable']) for r in rs) or empty()
+    if kind == 'cable_sets':
+        rs = rows(f"SELECT cs.CABLE_SET_ID, NVL(RTRIM(cs.CABLE_SET_NAME),'Set '||cs.CABLE_SET_ID) FROM <DOMAIN>.CABLE_SET cs WHERE cs.CABLE_ID={_iid(item_id)} ORDER BY cs.CABLE_SET_SEQ, cs.CABLE_SET_ID")
+        return "\n".join(item(f"{_iid(item_id)}:{r[0]}", r[1], 'cable_wires', ICONS['cable_set']) for r in rs) or empty()
+    if kind == 'cable_wires':
+        _p = str(item_id).split(':')
+        _cid = _p[0] if _p else '0'
+        _csid = _p[1] if len(_p) > 1 else '0'
+        rs = rows(f"SELECT w.WIRE_ID, NVL(RTRIM(w.WIRE_TAG),'Wire '||w.WIRE_ID), NVL(RTRIM(w.POLARITY),'') FROM <DOMAIN>.WIRE w WHERE w.CABLE_ID={_cid} AND w.CABLE_SET_ID={_csid} ORDER BY w.WIRE_ID")
+        _wo = [item(r[0], r[1], None, ICONS['shield'] if (r[2] or '').strip().upper()=='S' else ICONS['wire']) for r in rs]
+        return "\n".join(_wo) or empty()
     if kind in ('cross_cables_unit','cross_cables_plant'):
         rs = rows("SELECT TERM_SEQ, RTRIM(TERM1) FROM <DOMAIN>.CROSSTAB ORDER BY TERM_SEQ")
-        return "\n".join(item(r[0], r[1], None, '&#128268;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['cable']) for r in rs) or empty()
     if kind in ('datasheets_unit','datasheets_plant'):
         ff = _node_filter_sql(kind, 0)
         eu = f" AND s2.UNIT_ID={U}" if U else ""
         exf = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.SPEC_SHEET_DATA s2 JOIN <DOMAIN>.DRAWING d ON d.DWG_ID=s2.DWG_ID JOIN <DOMAIN>.COMPONENT c ON c.CMPNT_ID=s2.CMPNT_ID WHERE s2.SPEC_FORM_ID=s.SPEC_FORM_ID AND s2.DWG_ID>0{eu}{ff})" if ff else ""
         rs = rows(f"SELECT MIN(s.SPEC_FORM_ID), NVL(RTRIM(sf.SPEC_NAME),'(No Format)') FROM <DOMAIN>.SPEC_SHEET_DATA s LEFT JOIN <DOMAIN>.SPEC_FORM sf ON sf.SPEC_FORM_ID=s.SPEC_FORM_ID WHERE 1=1{uc('s.UNIT_ID')}{exf} GROUP BY NVL(RTRIM(sf.SPEC_NAME),'(No Format)') ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'datasheet_formats', '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'datasheet_formats', ICONS['tfolder']) for r in rs) or empty()
     if kind == 'datasheet_formats':
         rs = rows(f"SELECT MIN(d.DWG_ID), NVL(RTRIM(d.DWG_NAME),'DS-'||MIN(d.DWG_ID)) FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.DRAWING d ON d.DWG_ID=s.DWG_ID WHERE s.SPEC_FORM_ID IN (SELECT SPEC_FORM_ID FROM <DOMAIN>.SPEC_FORM WHERE NVL(RTRIM(SPEC_NAME),'(No Format)')=NVL((SELECT RTRIM(SPEC_NAME) FROM <DOMAIN>.SPEC_FORM WHERE SPEC_FORM_ID={_iid(item_id)}),'(No Format)')) AND d.DWG_ID>0{uc('s.UNIT_ID')}{_node_filter_sql('datasheet_formats', item_id)} GROUP BY RTRIM(d.DWG_NAME) ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'datasheet_docs', '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'datasheet_docs', ICONS['doc']) for r in rs) or empty()
     if kind == 'datasheet_docs':
         _nm = f"NVL((SELECT RTRIM(DWG_NAME) FROM <DOMAIN>.DRAWING WHERE DWG_ID={_iid(item_id)}),'~'||{_iid(item_id)})"
         _fm = f"(SELECT MIN(s2.SPEC_FORM_ID) FROM <DOMAIN>.SPEC_SHEET_DATA s2 WHERE s2.DWG_ID={_iid(item_id)})"
         rs = rows(f"SELECT DISTINCT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.COMPONENT c ON c.CMPNT_ID=s.CMPNT_ID WHERE s.DWG_ID IN (SELECT d.DWG_ID FROM <DOMAIN>.DRAWING d WHERE NVL(RTRIM(d.DWG_NAME),'~'||d.DWG_ID)={_nm}) AND s.SPEC_FORM_ID IN (SELECT SPEC_FORM_ID FROM <DOMAIN>.SPEC_FORM WHERE NVL(RTRIM(SPEC_NAME),'(No Format)')=NVL((SELECT RTRIM(SPEC_NAME) FROM <DOMAIN>.SPEC_FORM WHERE SPEC_FORM_ID={_fm}),'(No Format)')){_node_filter_sql(kind, item_id)} ORDER BY 2")
-        return "\n".join(f'<li><span class="node leaf" data-kind="tags" data-id="{r[0]}" data-name="{_da(r[1])}" onclick="event.stopPropagation();selectChildNode(this)"><span class="ic">&#127991;</span>{esc(r[1])}</span></li>' for r in rs) or empty()
+        return "\n".join(f'<li><span class="node leaf" data-kind="tags" data-id="{r[0]}" data-name="{_da(r[1])}" onclick="event.stopPropagation();selectChildNode(this)"><span class="ic">{ICONS["tag"]}</span>{esc(r[1])}</span></li>' for r in rs) or empty()
     if kind in ('drawings_unit','drawings_plant'):
         ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.DRAWING d WHERE d.DWG_TYPE_ID=dt.DWG_TYPE_ID AND d.UNIT_ID={U})" if U else f" AND EXISTS (SELECT 1 FROM <DOMAIN>.DRAWING d WHERE d.DWG_TYPE_ID=dt.DWG_TYPE_ID)"
         rs = rows(f"SELECT dt.DWG_TYPE_ID, RTRIM(dt.DWG_TYPE_NAME) FROM <DOMAIN>.DRAWING_TYPE dt WHERE dt.DWG_TYPE_ID<>1 AND (RTRIM(dt.DWG_TYPE_NAME) IS NOT NULL AND RTRIM(dt.DWG_TYPE_NAME) <> ' '){ex} ORDER BY dt.DWG_TYPE_NAME")
-        return "\n".join(item(r[0], r[1], 'drawing_types', '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'drawing_types', ICONS['doc']) for r in rs) or empty()
     if kind == 'drawing_types':
         rs = rows(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_TYPE_ID={_iid(item_id)}{uc('d.UNIT_ID')}{_node_filter_sql('drawing_types', item_id)} ORDER BY d.DWG_NAME")
-        return "\n".join(item(r[0], r[1], 'drawing_docs', '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'drawing_docs', ICONS['doc']) for r in rs) or empty()
     if kind == 'drawing_docs':
         rs = rows(f"SELECT DISTINCT s.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.DRAWING d ON s.DWG_ID=d.DWG_ID JOIN <DOMAIN>.COMPONENT c ON c.CMPNT_ID=s.CMPNT_ID WHERE c.DWG_ID={_iid(item_id)} AND s.DWG_ID IS NOT NULL{_node_filter_sql('drawing_docs', item_id)} ORDER BY d.DWG_NAME")
-        return "\n".join(item(r[0], r[1], 'datasheet_docs', '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'datasheet_docs', ICONS['doc']) for r in rs) or empty()
     if kind in ('telecom_unit','telecom_plant'):
         rs = rows(f"SELECT p.PANEL_ID, RTRIM(p.PANEL_NAME) FROM <DOMAIN>.PANEL p WHERE (p.PANEL_CATEGORY_ID=7 OR RTRIM(NVL(p.PANEL_NAME,'')) LIKE '%TELECOM%' OR p.PANEL_CATEGORY_ID IS NULL){uc('p.UNIT_ID')} ORDER BY p.PANEL_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['tfolder']) for r in rs) or empty()
+    if kind in ('spec_forms_unit','spec_forms_plant'):
+        # Specification Forms: Form No + Description -> Tags
+        # Only forms that have tags in this unit (or plant)
+        ff = _node_filter_sql(kind, 0)
+        eu = f" AND s.UNIT_ID={U}" if U else ""
+        # Get distinct spec forms with tags in this unit
+        rs = rows(f"SELECT sf.SPEC_FORM_ID, NVL(RTRIM(sf.SPEC_NAME),'(No Name)'), NVL(RTRIM(sf.SPEC_DESC),'') FROM <DOMAIN>.SPEC_FORM sf JOIN <DOMAIN>.SPEC_SHEET_DATA s ON s.SPEC_FORM_ID=sf.SPEC_FORM_ID WHERE sf.SPEC_FORM_ID<>0{eu}{ff} GROUP BY sf.SPEC_FORM_ID, sf.SPEC_NAME, sf.SPEC_DESC ORDER BY sf.SPEC_NAME")
+        return "\n".join(item(r[0], f"{r[1]} — {r[2]}" if r[2] else r[1], 'spec_form_tags', ICONS['tfolder']) for r in rs) or empty()
+    if kind == 'spec_form_tags':
+        # Tags under a specific spec form in this unit/plant
+        ff = _node_filter_sql(kind, item_id)
+        eu = f" AND s.UNIT_ID={U}" if U else ""
+        rs = rows(f"SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.COMPONENT c ON c.CMPNT_ID=s.CMPNT_ID WHERE s.SPEC_FORM_ID={_iid(item_id)}{eu}{ff} GROUP BY c.CMPNT_ID, c.CMPNT_NAME ORDER BY c.CMPNT_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['tag']) for r in rs) or empty()
     if kind in ('proc_equip_unit','proc_equip_plant'):
         ff = _node_filter_sql(kind, 0)
         eu = f" AND e.UNIT_ID={U}" if U else ""
-        ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.EQUIPMENT e WHERE e.EQUIP_TYPE_ID=et.EQUIP_TYPE_ID{eu}{ff})"
-        rs = rows(f"SELECT et.EQUIP_TYPE_ID, RTRIM(et.EQUIP_TYPE_NAME) FROM <DOMAIN>.EQUIPMENT_TYPE et WHERE (RTRIM(et.EQUIP_TYPE_NAME) IS NOT NULL AND RTRIM(et.EQUIP_TYPE_NAME) <> ' '){ex} ORDER BY et.EQUIP_TYPE_NAME")
-        return "\n".join(item(r[0], r[1], 'equip_types', '&#128193;') for r in rs) or empty()
+        # group by type NAME so duplicate EQUIPMENT_TYPE rows (same name, different id/unit) collapse into one folder
+        ex = (f" AND EXISTS (SELECT 1 FROM <DOMAIN>.EQUIPMENT e JOIN <DOMAIN>.EQUIPMENT_TYPE etx "
+              f"ON e.EQUIP_TYPE_ID=etx.EQUIP_TYPE_ID WHERE RTRIM(etx.EQUIP_TYPE_NAME)=RTRIM(et.EQUIP_TYPE_NAME){eu}{ff})")
+        rs = rows(f"SELECT MIN(et.EQUIP_TYPE_ID), RTRIM(et.EQUIP_TYPE_NAME) FROM <DOMAIN>.EQUIPMENT_TYPE et "
+                  f"WHERE (RTRIM(et.EQUIP_TYPE_NAME) IS NOT NULL AND RTRIM(et.EQUIP_TYPE_NAME) <> ' '){ex} "
+                  f"GROUP BY RTRIM(et.EQUIP_TYPE_NAME) ORDER BY RTRIM(et.EQUIP_TYPE_NAME)")
+        return "\n".join(item(r[0], r[1], 'equip_types', ICONS['tfolder']) for r in rs) or empty()
     if kind == 'equip_types':
-        rs = rows(f"SELECT e.EQUIP_ID, RTRIM(e.EQUIP_NAME) FROM <DOMAIN>.EQUIPMENT e WHERE e.EQUIP_TYPE_ID={_iid(item_id)}{uc('e.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY e.EQUIP_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        # representative type id -> name -> all equipment of that name across units, sorted by equip no
+        tn = rows(f"SELECT RTRIM(EQUIP_TYPE_NAME) FROM <DOMAIN>.EQUIPMENT_TYPE WHERE EQUIP_TYPE_ID={_iid(item_id)}")
+        if tn and tn[0][0]:
+            name = str(tn[0][0]).replace("'", "''")
+            rs = rows(f"SELECT e.EQUIP_ID, RTRIM(e.EQUIP_NAME) FROM <DOMAIN>.EQUIPMENT e "
+                      f"JOIN <DOMAIN>.EQUIPMENT_TYPE et ON e.EQUIP_TYPE_ID=et.EQUIP_TYPE_ID "
+                      f"WHERE RTRIM(et.EQUIP_TYPE_NAME)='{name}'{uc('e.UNIT_ID')}{_node_filter_sql(kind, item_id)} "
+                      f"ORDER BY e.EQUIP_NAME")
+        else:
+            rs = rows(f"SELECT e.EQUIP_ID, RTRIM(e.EQUIP_NAME) FROM <DOMAIN>.EQUIPMENT e WHERE e.EQUIP_TYPE_ID={_iid(item_id)}{uc('e.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY e.EQUIP_NAME")
+        return "\n".join(item(r[0], r[1], 'equip_tags', ICONS['proc_equip'], nkind='equip_types') for r in rs) or empty()
     if kind in ('lines_unit','lines_plant'):
         ff = _node_filter_sql(kind, 0)
         eu = f" AND l.UNIT_ID={U}" if U else ""
-        ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.LINE l WHERE l.LINE_TYPE_ID=lt.LINE_TYPE_ID{eu}{ff})"
-        rs = rows(f"SELECT lt.LINE_TYPE_ID, RTRIM(lt.LINE_TYPE_NAME) FROM <DOMAIN>.LINE_TYPE lt WHERE (RTRIM(lt.LINE_TYPE_NAME) IS NOT NULL AND RTRIM(lt.LINE_TYPE_NAME) <> ' '){ex} ORDER BY lt.LINE_TYPE_NAME")
-        return "\n".join(item(r[0], r[1], 'line_types', '&#128193;') for r in rs) or empty()
+        # group by type NAME so duplicate LINE_TYPE rows (same name, different id/unit) collapse into one folder
+        ex = (f" AND EXISTS (SELECT 1 FROM <DOMAIN>.LINE l JOIN <DOMAIN>.LINE_TYPE ltx "
+              f"ON l.LINE_TYPE_ID=ltx.LINE_TYPE_ID WHERE RTRIM(ltx.LINE_TYPE_NAME)=RTRIM(lt.LINE_TYPE_NAME){eu}{ff})")
+        rs = rows(f"SELECT MIN(lt.LINE_TYPE_ID), RTRIM(lt.LINE_TYPE_NAME) FROM <DOMAIN>.LINE_TYPE lt "
+                  f"WHERE (RTRIM(lt.LINE_TYPE_NAME) IS NOT NULL AND RTRIM(lt.LINE_TYPE_NAME) <> ' '){ex} "
+                  f"GROUP BY RTRIM(lt.LINE_TYPE_NAME) ORDER BY RTRIM(lt.LINE_TYPE_NAME)")
+        return "\n".join(item(r[0], r[1], 'line_types', ICONS['tfolder']) for r in rs) or empty()
     if kind == 'line_types':
-        rs = rows(f"SELECT l.LINE_ID, RTRIM(l.LINE_NUM) FROM <DOMAIN>.LINE l WHERE l.LINE_TYPE_ID={_iid(item_id)}{uc('l.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY l.LINE_NUM")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        # representative type id -> name -> all lines of that name across units, sorted by line no
+        tn = rows(f"SELECT RTRIM(LINE_TYPE_NAME) FROM <DOMAIN>.LINE_TYPE WHERE LINE_TYPE_ID={_iid(item_id)}")
+        if tn and tn[0][0]:
+            name = str(tn[0][0]).replace("'", "''")
+            rs = rows(f"SELECT l.LINE_ID, RTRIM(l.LINE_NUM) FROM <DOMAIN>.LINE l "
+                      f"JOIN <DOMAIN>.LINE_TYPE lt ON l.LINE_TYPE_ID=lt.LINE_TYPE_ID "
+                      f"WHERE RTRIM(lt.LINE_TYPE_NAME)='{name}'{uc('l.UNIT_ID')}{_node_filter_sql(kind, item_id)} "
+                      f"ORDER BY l.LINE_NUM")
+        else:
+            rs = rows(f"SELECT l.LINE_ID, RTRIM(l.LINE_NUM) FROM <DOMAIN>.LINE l WHERE l.LINE_TYPE_ID={_iid(item_id)}{uc('l.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY l.LINE_NUM")
+        return "\n".join(item(r[0], r[1], 'line_tags', ICONS['line'], nkind='line_types') for r in rs) or empty()
+    if kind == 'line_tags':
+        rs = rows(f"SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.COMPONENT c WHERE c.LINE_ID={_iid(item_id)}{_node_filter_sql(kind, item_id)} ORDER BY c.CMPNT_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['tag']) for r in rs) or empty()
+    if kind == 'equip_tags':
+        rs = rows(f"SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.COMPONENT c WHERE c.EQUIP_ID={_iid(item_id)}{_node_filter_sql(kind, item_id)} ORDER BY c.CMPNT_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['tag']) for r in rs) or empty()
     if kind in ('fieldbus_unit','fieldbus_plant'):
         rs = rows("SELECT s.CMPNT_ID, RTRIM(s.GROUP_NAME) FROM <DOMAIN>.FF_SEGMENT s ORDER BY s.GROUP_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['tfolder']) for r in rs) or empty()
     # Hook-Up hierarchy (SPI order): Type -> Typical -> (Tag No / Item).
     # Unit context (U) scopes typicals/tags to that unit; plant context lists all.
     if kind in ('hookups_unit', 'hookups_plant') and not _iid(item_id):
         ff = _node_filter_sql(kind, 0)
         ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.HOOK_UP_COMPONENT hc WHERE hc.HU_ID=h.HU_ID AND hc.UNIT_ID={U})" if U else " AND EXISTS (SELECT 1 FROM <DOMAIN>.HOOK_UP_COMPONENT hc WHERE hc.HU_ID=h.HU_ID)"
         rs = rows(f"SELECT DISTINCT ht.HU_TYPE_ID, RTRIM(ht.HU_TYPE_NAME) FROM <DOMAIN>.HOOK_UP h JOIN <DOMAIN>.HOOK_UP_TYPE ht ON ht.HU_TYPE_ID=h.HU_TYPE_ID WHERE h.HU_ID > 0{ex}{ff} ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'hookup_types', '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'hookup_types', ICONS['hookup_type']) for r in rs) or empty()
     if kind == 'hookup_types':
         ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.HOOK_UP_COMPONENT hc WHERE hc.HU_ID=h.HU_ID AND hc.UNIT_ID={U})" if U else ""
         rs = rows(f"SELECT h.HU_ID, RTRIM(h.HU_NAME) FROM <DOMAIN>.HOOK_UP h WHERE h.HU_ID>0 AND h.HU_TYPE_ID={_iid(item_id)}{ex}{_node_filter_sql('hookup_types', item_id)} ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'hookup_typical', '&#128196;', filt=False) for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'hookup_typical', ICONS['hookup_typical'], filt=False) for r in rs) or empty()
     if kind == 'hookup_typical':
-        return "\n".join([item(item_id, 'Tag No', 'hookup_tags', '&#128193;', filt=False), item(item_id, 'Item', 'hookup_items', '&#128193;', filt=False)])
+        return "\n".join([item(item_id, 'Tag No', 'hookup_tags', ICONS['tag'], filt=False), item(item_id, 'Item', 'hookup_items', ICONS['tfolder'], filt=False)])
     if kind == 'hookup_tags':
         ex = f" AND hc.UNIT_ID={U}" if U else ""
         rs = rows(f"SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.HOOK_UP_COMPONENT hc JOIN <DOMAIN>.COMPONENT c ON c.CMPNT_ID=hc.CMPNT_ID WHERE hc.HU_ID={_iid(item_id)}{ex} ORDER BY 2")
-        return "\n".join(item(r[0], r[1], None, '&#127991;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['tag']) for r in rs) or empty()
     if kind == 'hookup_items':
         fid = _iid(item_id)
         # Per-typical item list only (HOOK_UP_ITEM_LIST), NOT the whole sub-library.
         # No active-library restriction so typicals from any hookup library show their items.
         rs = rows(f"SELECT il.ITEM_LIST_ID, RTRIM(il.HUI_NUMBER)||' - '||RTRIM(il.HUI_DESC) FROM <DOMAIN>.HOOK_UP_ITEM_LIST l JOIN <DOMAIN>.ITEM_LIST il ON il.ITEM_LIST_ID=l.ITEM_LIST_ID WHERE l.HU_ID={fid} ORDER BY l.ITEM_ORDER, il.HUI_NUMBER")
-        return "\n".join(item(r[0], r[1], None, '&#128196;') for r in rs) or empty()
-    if kind == 'pids_plant' and not _iid(item_id):
-        rs = rows(f"SELECT DISTINCT a.AREA_ID, RTRIM(a.AREA_NAME) FROM <DOMAIN>.DRAWING d JOIN <DOMAIN>.PLANT_AREA_UNIT u ON d.UNIT_ID=u.UNIT_ID JOIN <DOMAIN>.PLANT_AREA a ON u.AREA_ID=a.AREA_ID WHERE d.DWG_TYPE_ID=1 AND d.UNIT_ID<>0 ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'pids_areas', '&#128506;', filt=False) for r in rs) or empty()
-    if kind == 'pids_areas':
-        rs = rows(f"SELECT DISTINCT u.UNIT_ID, RTRIM(u.UNIT_NAME) FROM <DOMAIN>.DRAWING d JOIN <DOMAIN>.PLANT_AREA_UNIT u ON d.UNIT_ID=u.UNIT_ID WHERE d.DWG_TYPE_ID=1 AND u.AREA_ID={_iid(item_id)} AND d.UNIT_ID<>0 ORDER BY 2")
-        return "\n".join(item(r[0], r[1], 'pids_units', '&#128230;', filt=False) for r in rs) or empty()
-    if kind == 'pids_units':
-        rs = rows(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_TYPE_ID=1 AND d.UNIT_ID={_iid(item_id)}{_node_filter_sql('pids_units', item_id)} ORDER BY d.DWG_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128196;') for r in rs) or empty()
-    if kind == 'pids_unit':
-        rs = rows(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_TYPE_ID=1{uc('d.UNIT_ID')} ORDER BY d.DWG_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['doc']) for r in rs) or empty()
+    if kind == 'reference_docs_plant' and not _iid(item_id):
+        rs = rows(f"SELECT DISTINCT u.UNIT_ID, RTRIM(u.UNIT_NAME) FROM <DOMAIN>.DRAWING d JOIN <DOMAIN>.PLANT_AREA_UNIT u ON d.UNIT_ID=u.UNIT_ID WHERE d.DWG_TYPE_ID=1 AND d.UNIT_ID<>0 ORDER BY 2")
+        return "\n".join(item(r[0], r[1], 'reference_docs_units', ICONS['unit'], filt=False) for r in rs) or empty()
+    if kind == 'reference_docs_units':
+        rs = rows(f"SELECT DISTINCT d.DWG_TYPE_ID, RTRIM(dt.DWG_TYPE_NAME) FROM <DOMAIN>.DRAWING d JOIN <DOMAIN>.DRAWING_TYPE dt ON d.DWG_TYPE_ID=dt.DWG_TYPE_ID WHERE d.DWG_TYPE_ID=1 AND d.UNIT_ID={_iid(item_id)} ORDER BY 2")
+        return "\n".join(item(r[0], r[1], 'reference_docs_types', ICONS['tfolder'], filt=False) for r in rs) or empty()
+    if kind == 'reference_docs_types':
+        rs = rows(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_TYPE_ID={_iid(item_id)} AND d.UNIT_ID={_node_filter_sql('reference_docs_units', item_id).split('AND d.UNIT_ID=')[1].split(' ')[0] if 'AND d.UNIT_ID=' in _node_filter_sql('reference_docs_units', item_id) else '0'} ORDER BY d.DWG_NAME")
+        # Use simpler approach: get the unit from parent
+        return "\n".join(item(r[0], r[1], 'reference_doc_tags', ICONS['doc']) for r in rs) or empty()
+    if kind == 'reference_doc_tags':
+        rs = rows(f"SELECT DISTINCT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.COMPONENT c WHERE c.DWG_ID={_iid(item_id)} AND NVL(RTRIM(c.CMPNT_NAME),' ') <> ' ' ORDER BY 2")
+        return "\n".join(item(r[0], r[1], 'tag_children', ICONS['tag']) for r in rs) or empty()
     if kind in ('controllers_unit','controllers_plant'):
         rs = rows(f"SELECT DISTINCT a.AREA_ID, RTRIM(a.AREA_NAME) FROM <DOMAIN>.CONTROLLER c JOIN <DOMAIN>.PLANT_AREA a ON c.AREA_ID=a.AREA_ID WHERE 1=1{uc('c.UNIT_ID')} ORDER BY a.AREA_ID")
-        return "\n".join(item(r[0], r[1], 'ctrl_areas', '&#128506;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'ctrl_areas', ICONS['area']) for r in rs) or empty()
     if kind == 'ctrl_areas':
         rs = rows(f"SELECT DISTINCT u.UNIT_ID, RTRIM(u.UNIT_NAME) FROM <DOMAIN>.CONTROLLER c JOIN <DOMAIN>.PLANT_AREA_UNIT u ON c.UNIT_ID=u.UNIT_ID WHERE c.AREA_ID={_iid(item_id)} AND c.UNIT_ID<>0{uc('c.UNIT_ID')}{_node_filter_sql('ctrl_areas', item_id)} ORDER BY u.UNIT_ID")
-        return "\n".join(item(r[0], r[1], 'ctrl_units', '&#128230;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'ctrl_units', ICONS['unit']) for r in rs) or empty()
     if kind == 'ctrl_units':
         rs = rows(f"SELECT DISTINCT p.PANEL_ID, RTRIM(p.PANEL_NAME) FROM <DOMAIN>.CONTROLLER c JOIN <DOMAIN>.APPARATUS a ON a.CONTROLLER_ID=c.CONTROLLER_ID JOIN <DOMAIN>.PANEL p ON a.PANEL_ID=p.PANEL_ID WHERE c.UNIT_ID={_iid(item_id)} AND a.PANEL_ID<>0{_node_filter_sql('ctrl_units', item_id)} ORDER BY p.PANEL_ID")
-        return "\n".join(item(r[0], r[1], 'ctrl_panels', '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'ctrl_panels', ICONS['dcs']) for r in rs) or empty()
     if kind == 'ctrl_panels':
         rs = rows(f"SELECT DISTINCT c.CONTROLLER_ID, RTRIM(c.CONTROLLER_NAME) FROM <DOMAIN>.CONTROLLER c JOIN <DOMAIN>.APPARATUS a ON a.CONTROLLER_ID=c.CONTROLLER_ID WHERE a.PANEL_ID={_iid(item_id)} AND c.CONTROLLER_ID<>0 AND (RTRIM(c.CONTROLLER_NAME) IS NOT NULL AND RTRIM(c.CONTROLLER_NAME) <> ' '){_node_filter_sql('ctrl_panels', item_id)} ORDER BY c.CONTROLLER_ID")
-        return "\n".join(item(r[0], r[1], None, '&#9889;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'ctrl_racks', ICONS['controller']) for r in rs) or empty()
+    if kind == 'ctrl_racks':
+        # ponytail: rack per controller dari CABINET_RACK/RACK_POSITION; slot lalu wiring equipment
+        rs = rows(f"SELECT DISTINCT rp.RACK_ID, RTRIM(cr.CABINET_RACK_NAME) FROM <DOMAIN>.RACK_POSITION rp JOIN <DOMAIN>.CABINET_RACK cr ON cr.RACK_ID=rp.RACK_ID WHERE rp.CONTROLLER_ID={_iid(item_id)} AND NVL(RTRIM(cr.CABINET_RACK_NAME),' ') <> ' ' ORDER BY 1")
+        return "\n".join(item(r[0], r[1], 'rack_slots', ICONS['rack']) for r in rs) or empty()
+    if kind == 'rack_slots':
+        rs = rows(f"SELECT rp.RACK_POS_ID, RTRIM(rp.RACK_POS_NAME) FROM <DOMAIN>.RACK_POSITION rp WHERE rp.RACK_ID={_iid(item_id)} AND NVL(RTRIM(rp.RACK_POS_NAME),' ') <> ' ' ORDER BY rp.RACK_POS_SEQ, rp.RACK_POS_ID")
+        return "\n".join(item(r[0], r[1], 'rack_wiring', ICONS['slot_w']) for r in rs) or empty()
+    if kind == 'rack_wiring':
+        rs = rows(f"SELECT a.APPAR_ID, RTRIM(a.APPAR_NAME) FROM <DOMAIN>.APPARATUS a WHERE a.RACK_POS_ID={_iid(item_id)} AND NVL(RTRIM(a.APPAR_NAME),' ') <> ' ' ORDER BY a.APPAR_SEQ, a.APPAR_ID")
+        return "\n".join(item(r[0], r[1], None, ICONS['cn_conn']) for r in rs) or empty()
     if kind in ('dwg_blocks_unit','dwg_blocks_plant'):
         rs = rows("SELECT 0, RTRIM(b.DWG_EXTERNAL_BLK_TYPE_NAME) FROM <DOMAIN>.DRAWING_EXTERNAL_BLOCK_TYPE b WHERE RTRIM(b.DWG_EXTERNAL_BLK_TYPE_NAME) != '' ORDER BY b.DWG_EXTERNAL_BLK_TYPE_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['doc']) for r in rs) or empty()
     if kind in ('elec_equip_unit','elec_equip_plant'):
         eu = f" AND e.UNIT_ID={U}" if U else ""
         ex = f" AND EXISTS (SELECT 1 FROM <DOMAIN>.ELECTRICAL_EQUIPMENT e WHERE e.ELECT_EQUIP_TYPE_ID=et.ELECT_EQUIP_TYPE_ID{eu})"
         rs = rows(f"SELECT et.ELECT_EQUIP_TYPE_ID, RTRIM(et.ELECT_EQUIP_TYPE_NAME) FROM <DOMAIN>.ELECTRICAL_EQUIPMENT_TYPE et WHERE (RTRIM(et.ELECT_EQUIP_TYPE_NAME) IS NOT NULL AND RTRIM(et.ELECT_EQUIP_TYPE_NAME) <> ' '){ex} ORDER BY et.ELECT_EQUIP_TYPE_NAME")
-        return "\n".join(item(r[0], r[1], 'elec_types', '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'elec_types', ICONS['tfolder']) for r in rs) or empty()
     if kind == 'elec_types':
         rs = rows(f"SELECT e.ELECT_EQUIP_ID, RTRIM(e.ELECT_EQUIP_NAME) FROM <DOMAIN>.ELECTRICAL_EQUIPMENT e WHERE e.ELECT_EQUIP_TYPE_ID={_iid(item_id)}{uc('e.UNIT_ID')}{_node_filter_sql(kind, item_id)} ORDER BY e.ELECT_EQUIP_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['tfolder']) for r in rs) or empty()
     if kind in ('test_equip_unit','test_equip_plant'):
         rs = rows(f"SELECT t.CALIB_EQUIP_ID, RTRIM(t.CALIB_EQUIP_NAME) FROM <DOMAIN>.CALIBRATION_EQUIPMENT t WHERE 1=1{uc('t.UNIT_ID')} ORDER BY t.CALIB_EQUIP_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128193;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['tfolder']) for r in rs) or empty()
     if kind == 'functional_req':
         rs = rows(f"SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.COMPONENT c WHERE c.CMPNT_CAT_ID=8{uc('c.UNIT_ID')} ORDER BY c.CMPNT_NAME")
-        return "\n".join(item(r[0], r[1], 'tag_children', '&#127991;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'tag_children', ICONS['tag']) for r in rs) or empty()
     if kind == 'electrical_tags':
         rs = rows(f"SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) FROM <DOMAIN>.COMPONENT c WHERE c.CMPNT_CAT_ID=5{uc('c.UNIT_ID')} ORDER BY c.CMPNT_NAME")
-        return "\n".join(item(r[0], r[1], 'tag_children', '&#127991;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], 'tag_children', ICONS['tag']) for r in rs) or empty()
     if kind == 'loop_layout':
         rs = rows(f"SELECT s.LOOP_SET_ID, RTRIM(s.LOOP_SET_NAME) FROM <DOMAIN>.ESL_SETTING s WHERE 1=1{uc('s.UNIT_ID')} ORDER BY s.LOOP_SET_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128196;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['doc']) for r in rs) or empty()
     if kind == 'spec_forms':
-        rs = rows(f"SELECT s.CMPNT_ID, RTRIM(f.SPEC_NAME) FROM <DOMAIN>.SPEC_SHEET_DATA s LEFT JOIN <DOMAIN>.SPEC_FORM f ON s.SPEC_FORM_ID=f.SPEC_FORM_ID WHERE 1=1{uc('s.UNIT_ID')} ORDER BY f.SPEC_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128196;') for r in rs) or empty()
+        ff = _node_filter_sql(kind, 0)
+        eu = f" AND s.UNIT_ID={U}" if U else ""
+        rs = rows(f"SELECT sf.SPEC_FORM_ID, NVL(RTRIM(sf.SPEC_FORM_CNUM),''), NVL(RTRIM(sf.SPEC_NAME),''), NVL(RTRIM(sf.SPEC_DESC),'') FROM <DOMAIN>.SPEC_FORM sf JOIN <DOMAIN>.SPEC_SHEET_DATA s ON s.SPEC_FORM_ID=sf.SPEC_FORM_ID WHERE sf.SPEC_FORM_ID<>0{eu}{ff} GROUP BY sf.SPEC_FORM_ID, sf.SPEC_FORM_CNUM, sf.SPEC_NAME, sf.SPEC_DESC ORDER BY sf.SPEC_FORM_CNUM")
+        return "\n".join(item(r[0], f"{r[1]} — {r[2]}" + (f" — {r[3]}" if r[3] else ""), 'spec_form_tags', ICONS['tfolder']) for r in rs) or empty()
     if kind == 'uncoupled_cs_tags':
         rs = rows(f"SELECT cs.CS_TAG_ID, RTRIM(cs.CS_TAG_NAME) FROM <DOMAIN>.CONTROL_SYSTEM_TAG cs WHERE (cs.CMPNT_ID IS NULL OR cs.CMPNT_ID=0){uc('cs.UNIT_ID')} ORDER BY cs.CS_TAG_NAME")
-        return "\n".join(item(r[0], r[1], None, '&#128274;') for r in rs) or empty()
+        return "\n".join(item(r[0], r[1], None, ICONS['cs_tag']) for r in rs) or empty()
+    if kind == 'cs_tags_folder':
+        rs = rows(f"SELECT CS_TAG_ID, RTRIM(CS_TAG_NAME) FROM <DOMAIN>.CONTROL_SYSTEM_TAG WHERE CMPNT_ID = {_iid(item_id)} AND RTRIM(CS_TAG_NAME) != '' ORDER BY CS_TAG_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['cs_tag']) for r in rs) or empty()
+    if kind == 'loop_drawings_folder':
+        rs = rows(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.LOOP_DRAWING ld JOIN <DOMAIN>.DRAWING d ON ld.DWG_ID = d.DWG_ID WHERE ld.LOOP_ID IN (SELECT LOOP_ID FROM <DOMAIN>.COMPONENT WHERE CMPNT_ID = {_iid(item_id)}) AND d.DWG_ID > 0 AND RTRIM(d.DWG_NAME) != '' ORDER BY d.DWG_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['doc_cascade']) for r in rs) or empty()
+    if kind == 'process_data_folder':
+        rs = rows(f"SELECT DISTINCT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_NAME LIKE (SELECT RTRIM(CMPNT_NAME) + '%' FROM <DOMAIN>.COMPONENT WHERE CMPNT_ID = {_iid(item_id)}) AND d.DWG_ID > 0 ORDER BY d.DWG_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['doc_cascade']) for r in rs) or empty()
+    if kind == 'spec_sheets_folder':
+        rs = rows(f"SELECT DISTINCT s.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.SPEC_SHEET_DATA s JOIN <DOMAIN>.DRAWING d ON s.DWG_ID = d.DWG_ID WHERE s.CMPNT_ID = {_iid(item_id)} AND d.DWG_ID > 0 ORDER BY d.DWG_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['doc_cascade']) for r in rs) or empty()
+    if kind == 'documents_folder':
+        rs = rows(f"SELECT CMPNT_DOC_ID, RTRIM(DOCUMENT_NAME) FROM <DOMAIN>.COMPONENT_DOCUMENT WHERE CMPNT_ID = {_iid(item_id)} AND RTRIM(DOCUMENT_NAME) != '' ORDER BY DOCUMENT_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['doc']) for r in rs) or empty()
+    if kind == 'cables_folder':
+        rs = rows(f"SELECT DISTINCT c.CABLE_ID, RTRIM(c.CABLE_NAME) FROM <DOMAIN>.WIRE_TERMINAL wt JOIN <DOMAIN>.WIRE w ON wt.WIRE_ID = w.WIRE_ID JOIN <DOMAIN>.CABLE c ON w.CABLE_ID = c.CABLE_ID WHERE wt.CMPNT_ID = {_iid(item_id)} AND c.CABLE_ID <> 1 AND NVL(RTRIM(c.CABLE_NAME),' ') <> ' ' ORDER BY c.CABLE_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['cable']) for r in rs) or empty()
+    if kind == 'hookup_drawings_folder':
+        rs = rows(f"SELECT d.DWG_ID, RTRIM(d.DWG_NAME) FROM <DOMAIN>.DRAWING d WHERE d.DWG_NAME LIKE (SELECT RTRIM(CMPNT_NAME) + '%' FROM <DOMAIN>.COMPONENT WHERE CMPNT_ID = {_iid(item_id)}) AND d.DWG_NAME LIKE '%HOOKUP%' AND d.DWG_ID > 0 ORDER BY d.DWG_NAME")
+        return "\n".join(item(r[0], r[1], None, ICONS['doc_cascade']) for r in rs) or empty()
+    if kind == 'dcs_yokogawa_node':
+        parts = item_id.split('_')
+        if len(parts) >= 4:
+            return _dcs_yokogawa_node_children(parts[2], parts[3])
+        return empty()
+    if kind == 'dcs_yokogawa_io_unit':
+        parts = item_id.split('_')
+        if len(parts) >= 5:
+            return _dcs_yokogawa_io_unit_children(parts[2], parts[3], parts[4])
+        return empty()
+    if kind == 'dcs_yokogawa_module':
+        parts = item_id.split('_')
+        if len(parts) >= 6:
+            return _dcs_yokogawa_module_children(parts[2], parts[3], parts[4], parts[5])
+        return empty()
+    if kind == 'dcs_yokogawa_channel':
+        parts = item_id.split('_')
+        if len(parts) >= 7:
+            return _dcs_yokogawa_channel_children(parts[2], parts[3], parts[4], parts[5], parts[6])
+        return empty()
     return empty()
 
 @app.get("/api/tree/children")
@@ -1265,6 +2628,61 @@ def api_tree_children():
     elif scope.startswith('plant:'):
         plant = scope[6:]
     return _tree_child_items_html(kind, unit, plant, item)
+
+
+# === Milestone API for report change tracking ===
+def _get_milestone(report_kind, unit_num):
+    sql = f"""SELECT milestone_seq, milestone_rev, changes_log_seq, issued_at, issued_by, package_doc_id, notes
+              FROM <DOMAIN>.WEBSPI_REPORT_MILESTONE
+              WHERE report_kind = '{report_kind}' AND unit_num = {unit_num}
+              ORDER BY milestone_seq DESC"""
+    rs = q(sql)
+    if rs:
+        r = rs[0]
+        return {'milestone_seq': r[0], 'milestone_rev': r[1], 'changes_log_seq': r[2],
+                'issued_at': r[3], 'issued_by': r[4], 'package_doc_id': r[5], 'notes': r[6]}
+    return None
+
+def _fetch_changes_since(report_kind, unit_num, since_seq):
+    if report_kind == 'instrument_list':
+        table_names = "('COMPONENT','UDF_COMPONENT')"
+    elif report_kind == 'instrument_index':
+        table_names = "('COMPONENT','UDF_COMPONENT','LOOP')"
+    elif report_kind == 'io_list':
+        table_names = "('COMPONENT','UDF_COMPONENT','APPARATUS','CHANNEL','WIRE_TERMINAL','PANEL_STRIP')"
+    else:
+        return []
+    sql = f"""SELECT cl.SEQ_NUM, cl.TABLE_NAME, cl.COL_NAME, cl.OLD_VALUE, cl.NEW_VALUE, cl.DATE_TIME, cl.USER_NAME, cl.PK_LIST_COL_NAMES, cl.PK_LIST_COL_VALUES
+              FROM <DOMAIN>.CHANGES_LOG cl
+              WHERE cl.SEQ_NUM > {since_seq} AND cl.TABLE_NAME IN {table_names}
+                AND EXISTS (SELECT 1 FROM <DOMAIN>.COMPONENT c WHERE c.CMPNT_ID = CAST(cl.PK_LIST_COL_VALUES AS INT) {uc('c.UNIT_ID')})
+              ORDER BY cl.SEQ_NUM"""
+    return q(sql) or []
+
+@app.get("/api/milestone/<report_kind>/<int:unit_num>")
+def api_get_milestone(report_kind, unit_num):
+    if report_kind not in ('instrument_list', 'instrument_index', 'io_list'):
+        return jsonify({'error': 'Invalid report kind'}), 400
+    ms = _get_milestone(report_kind, unit_num)
+    if ms:
+        return jsonify(ms)
+    return jsonify({'milestone_seq': 0, 'milestone_rev': '', 'changes_log_seq': 0})
+
+@app.post("/api/milestone/<report_kind>/<int:unit_num>")
+def api_set_milestone(report_kind, unit_num):
+    if report_kind not in ('instrument_list', 'instrument_index', 'io_list'):
+        return jsonify({'error': 'Invalid report kind'}), 400
+    data = request.get_json(silent=True) or {}
+    notes = data.get('notes', '')
+    cursor_sql = f"SELECT ISNULL(MAX(SEQ_NUM), 0) FROM <DOMAIN>.CHANGES_LOG"
+    cursor = q(cursor_sql)[0][0] if q(cursor_sql) else 0
+    rev_sql = f"""SELECT ISNULL(MAX(milestone_seq), 0) + 1 FROM <DOMAIN>.WEBSPI_REPORT_MILESTONE WHERE report_kind = '{report_kind}' AND unit_num = {unit_num}"""
+    next_seq = q(rev_sql)[0][0] if q(rev_sql) else 1
+    milestone_rev = str(next_seq)
+    ins_sql = f"""INSERT INTO <DOMAIN>.WEBSPI_REPORT_MILESTONE (report_kind, unit_num, milestone_seq, milestone_rev, changes_log_seq, issued_at, issued_by, notes)
+                  VALUES ('{report_kind}', {unit_num}, {next_seq}, '{milestone_rev}', {cursor}, SYSDATETIME(), '{session.get("username","webspi")}', '{notes.replace("'", "''")}')"""
+    q(ins_sql)
+    return jsonify({'milestone_seq': next_seq, 'milestone_rev': milestone_rev, 'changes_log_seq': cursor})
 
 def get_unit_loops_html(uid):
     loop_rules = session.get(f"unit_loop_filter_{uid}") or []
@@ -1291,7 +2709,7 @@ def get_unit_loops_html(uid):
         child_html = get_loop_children_html(lid) if is_pre_exp else ""
         data_loaded = ' data-loaded="true"' if is_pre_exp else ''
         es_badge = '<sup style="font-size:9px;color:#004080;font-weight:bold;margin-right:2px;">ES</sup>' if ('2000B' in lname or '2100B' in lname) else ''
-        out.append(f'<li><div class="tree-row"><span class="{tg_cls_l}" onclick="event.stopPropagation();toggleSubNode(this, \'loop\', {lid})">{tg_char_l}</span><span class="node" data-kind="loops" data-id="{lid}" data-name="{_da(lname)}" onclick="event.stopPropagation();selectLoopItem(this, {lid}, \'{lname}\')"><span class="ic" style="color:#004080;font-weight:bold;">&#10148;</span>{es_badge}{lname}</span></div>')
+        out.append(f'<li><div class="tree-row"><span class="{tg_cls_l}" onclick="event.stopPropagation();toggleSubNode(this, \'loop\', {lid})">{tg_char_l}</span><span class="node" data-kind="loops" data-id="{lid}" data-name="{_da(lname)}" onclick="event.stopPropagation();selectLoopItem(this, {lid}, \'{lname}\')"><span class="ic" style="color:#004080;font-weight:bold;">{ICONS["loop"]}</span>{es_badge}{lname}</span></div>')
         out.append(f'<ul class="sub-tree" id="loop-children-{lid}" style="display:{disp_l};"{data_loaded}>{child_html}</ul></li>')
     return "\n".join(out)
 
@@ -1319,7 +2737,7 @@ def get_unit_tags_html(uid):
         disp_t = "block" if is_pre_exp else "none"
         child_html_t = get_tag_children_html(cid) if is_pre_exp else ""
         data_loaded_t = ' data-loaded="true"' if is_pre_exp else ''
-        out.append(f'<li><div class="tree-row"><span class="{tg_cls_t}" onclick="event.stopPropagation();toggleSubNode(this, \'tag\', {cid})">{tg_char_t}</span><span class="node" data-kind="tags" data-id="{cid}" data-name="{_da(cname)}" onclick="event.stopPropagation();selectTagItem(this, {cid}, \'{cname}\')"><span class="ic" style="color:#cc0000;">&#127991;</span>{cname}</span></div>')
+        out.append(f'<li><div class="tree-row"><span class="{tg_cls_t}" onclick="event.stopPropagation();toggleSubNode(this, \'tag\', {cid})">{tg_char_t}</span><span class="node" data-kind="tags" data-id="{cid}" data-name="{_da(cname)}" onclick="event.stopPropagation();selectTagItem(this, {cid}, \'{cname}\')"><span class="ic" style="color:#cc0000;">{ICONS["tag"]}</span>{cname}</span></div>')
         out.append(f'<ul class="sub-tree" id="tag-children-{cid}" style="display:{disp_t};"{data_loaded_t}>{child_html_t}</ul></li>')
     return "\n".join(out)
 
@@ -1328,21 +2746,21 @@ def get_unit_folders_html(uid, is_pre_expanded=False):
     # --- SPI unit folders: 9 folder instrumentasi; klik = subtree di tree ---
     # ponytail: tanpa angka count (parity SPI UI); count query dihapus, add when perlu badge
     spi_instr = [
-        ("Functional Requirement", "functional_req", "&#128196;"),
-        ("Loops", "loops", "&#128193;"),
-        ("Loop Layouts", "loop_layout", "&#128196;"),
-        ("Instruments", "tags", "&#128193;"),
-        ("Specification Forms", "spec_forms", "&#128196;"),
-        ("Electrical Tags", "electrical_tags", "&#9889;"),
-        ("Uncoupled CS Tags", "uncoupled_cs_tags", "&#9889;"),
-        ("Panels by Category", "panels_cat", "&#128193;"),
-        ("Cables", "cables_unit", "&#128268;"),
+        ("Functional Requirement", "functional_req", ICONS['tfolder']),
+        ("Loops", "loops", ICONS['tfolder']),
+        ("Loop Layouts", "loop_layout", ICONS['tfolder']),
+        ("Instruments", "tags", ICONS['tfolder']),
+        ("Specification Forms", "spec_forms", ICONS['spec_root']),
+        ("Electrical Tags", "electrical_tags", ICONS['tfolder']),
+        ("Uncoupled CS Tags", "uncoupled_cs_tags", ICONS['tfolder']),
+        ("Panels by Category", "panels_cat", ICONS['tfolder']),
+        ("Cables", "cables_unit", ICONS['tfolder']),
     ]
     for label, kind, icon in spi_instr:
-        has_filt = bool(session.get(f"unit_{kind}_filter_{uid}"))
+        has_filt = _has_filter(kind, uid)
         filt_btn = f'<button class="tree-filter-btn{" active-filter" if has_filt else ""}" title="Filter {label}" onclick="event.stopPropagation();openFilterModal(\'{kind}\', \'{label}\', {uid})">&#9661;</button>'
         out.append(f'<li><div class="tree-row"><span class="toggle" onclick="toggleFolderNode(this, \'{kind}\', \'unit:{uid}\')">&#9656;</span>'
-                   f'<span class="node" onclick="toggleFolderNode(this, \'{kind}\', \'unit:{uid}\')"><span class="ic">{icon}</span>{label}</span>{filt_btn}</div>'
+                   f'<span class="node" data-kind="folder_{kind}" data-name="{label}" data-id="{uid}" onclick="toggleFolderNode(this, \'{kind}\', \'unit:{uid}\')"><span class="ic">{icon}</span>{label}</span>{filt_btn}</div>'
                    f'<ul class="sub-tree" id="folder-children-{kind}-{uid}" style="display:none"></ul></li>')
 
     return "\n".join(out)
@@ -1357,7 +2775,7 @@ def render_unit_node_html(uid_item, uname_item, aid_item, aname_item="", is_acti
 
     out = []
     out.append(f'<li><div class="tree-row"><span class="{tg_cls}" onclick="event.stopPropagation();toggleSubNode(this, \'unit\', {uid_item})">{tg_char}</span>'
-               f'<span class="node{cur_cls}" onclick="event.stopPropagation();selectUnitNode(this, {uid_item}, \'{uname_item}\', \'{aname_item}\')">'
+               f'<span class="node{cur_cls}" data-kind="unit" data-id="{uid_item}" data-name="{_da(uname_item)}" onclick="event.stopPropagation();selectUnitNode(this, {uid_item}, \'{uname_item}\', \'{aname_item}\')">'
                f'<span class="ic">{ICONS['unit']}</span>{uname_item}</span></div>')
     out.append(f'<ul class="sub-tree" id="unit-children-{uid_item}" style="display:{disp};"{data_loaded}>{child_html}</ul></li>')
     return "\n".join(out)
@@ -1441,12 +2859,12 @@ def api_tree():
 
     out = ['<ul class="tree">']
     # Root: Domain Explorer
-    out.append('<li><div class="tree-row"><span class="toggle open" onclick="tgRow(this)">&#9662;</span><span class="node open" onclick="tgRow(this)"><span class="ic">&#128193;</span>Domain Explorer</span></div><ul>')
+    out.append('<li><div class="tree-row"><span class="toggle open" onclick="tgRow(this)">&#9662;</span><span class="node open" onclick="tgRow(this)"><span class="ic">' + ICONS['domroot'] + '</span>Domain Explorer</span></div><ul>')
 
     # Plant / Domain: LNG
     plant_funnel = '<span class="ic-filter-active" title="Filter applied on Plant">&#128065;</span>' if has_plant_filter else ''
     plant_filter_cls = " active-filter" if has_plant_filter else ""
-    out.append(f'<li><div class="tree-row"><span class="toggle open" onclick="tgRow(this)">&#9662;</span><span class="node open" onclick="selectNode(this, \'areas_plant\', \'plant={pid}\', {area_cnt})"><span class="ic">{ICONS['plant']}</span>{plant_funnel}{pname}</span><button class="tree-filter-btn{plant_filter_cls}" title="Filter Areas" onclick="event.stopPropagation();openFilterModal(\'plant\', \'Plant\', {pid})">&#9661;</button></div><ul>')
+    out.append(f'<li><div class="tree-row"><span class="toggle open" onclick="tgRow(this)">&#9662;</span><span class="node open" data-kind="plant" data-id="{pid}" data-name="{pname}" onclick="selectNode(this, \'areas_plant\', \'plant={pid}\', {area_cnt})"><span class="ic">{ICONS['plant']}</span>{plant_funnel}{pname}</span><button class="tree-filter-btn{plant_filter_cls}" title="Filter Areas" onclick="event.stopPropagation();openFilterModal(\'plant\', \'Plant\', {pid})">&#9661;</button></div><ul>')
 
     # Iterate over Areas under LNG
     for aid_item, aname_item in areas:
@@ -1461,7 +2879,7 @@ def api_tree():
         tg_char = "&#9662;" if is_area_open else "&#9656;"
         disp = "block" if is_area_open else "none"
 
-        out.append(f'<li><div class="tree-row"><span class="{tg_cls}" onclick="event.stopPropagation();toggleSubNode(this, \'area\', {aid_item})">{tg_char}</span><span class="node open" onclick="selectNode(this, \'units_area\', \'area={aid_item}\')"><span class="ic">{ICONS['area']}</span>{area_funnel}{aname_item}</span><button class="tree-filter-btn{area_filter_cls}" title="Filter Units" onclick="event.stopPropagation();openFilterModal(\'area\', \'Area\', {aid_item})">&#9661;</button></div>')
+        out.append(f'<li><div class="tree-row"><span class="{tg_cls}" onclick="event.stopPropagation();toggleSubNode(this, \'area\', {aid_item})">{tg_char}</span><span class="node open" data-kind="area" data-id="{aid_item}" data-name="{aname_item}" onclick="selectNode(this, \'units_area\', \'area={aid_item}\')"><span class="ic">{ICONS['area']}</span>{area_funnel}{aname_item}</span><button class="tree-filter-btn{area_filter_cls}" title="Filter Units" onclick="event.stopPropagation();openFilterModal(\'area\', \'Area\', {aid_item})">&#9661;</button></div>')
         out.append(f'<ul class="sub-tree" id="area-children-{aid_item}" style="display:{disp};">')
 
         if is_area_open:
@@ -1495,16 +2913,16 @@ def api_tree():
         ("Lines", "lines_plant", True),
         ("Fieldbus Segments", "fieldbus_plant", False),
         ("Hook-Ups", "hookups_plant", True),
-        ("P&IDs", "pids_plant", False),
+        ("Reference Doc", "reference_docs_plant", False),
         ("Controllers", "controllers_plant", False),
         ("Drawing Block Types", "dwg_blocks_plant", False),
         ("Electrical Equipment", "elec_equip_plant", False),
         ("Test Equipment", "test_equip_plant", False),
     ]
     for dlabel, dkind, filt in plant_folders:
-        has_filt = bool(session.get(f"unit_{dkind}_filter_0"))
+        has_filt = _has_filter(dkind, 0)
         fbtn = f'<button class="tree-filter-btn{" active-filter" if has_filt else ""}" title="Filter {dlabel}" onclick="event.stopPropagation();openFilterModal(\'{dkind}\', \'{dlabel}\', 0)">&#9661;</button>' if filt else ''
-        out.append(f'<li><div class="tree-row"><span class="toggle" onclick="toggleFolderNode(this, \'{dkind}\', \'plant:{pid}\')">&#9656;</span><span class="node" onclick="toggleFolderNode(this, \'{dkind}\', \'plant:{pid}\')"><span class="ic">&#128193;</span>{dlabel}</span>{fbtn}</div><ul class="sub-tree" id="folder-children-{dkind}-{pid}" style="display:none"></ul></li>')
+        out.append(f'<li><div class="tree-row"><span class="toggle" onclick="toggleFolderNode(this, \'{dkind}\', \'plant:{pid}\')">&#9656;</span><span class="node" data-kind="folder_{dkind}" data-name="{dlabel}" data-id="{pid}" onclick="toggleFolderNode(this, \'{dkind}\', \'plant:{pid}\')"><span class="ic">{ICONS["tfolder"]}</span>{dlabel}</span>{fbtn}</div><ul class="sub-tree" id="folder-children-{dkind}-{pid}" style="display:none"></ul></li>')
 
     # Close Plant and Domain Explorer
     out.append('</ul></li></ul></li></ul>')
@@ -1512,33 +2930,107 @@ def api_tree():
 
 
 
+REF_FOLDERS = [
+    ("panels", "Panels"),
+    ("cables", "Cables"),
+    ("wiring", "Wiring Equipment"),
+    ("hookup_libs", "Hook-Up Item Libraries"),
+    ("macros", "Macros"),
+    ("typical_loops", "Typical Loops"),
+    ("typical_instruments", "Typical Instruments"),
+    ("queries", "Queries"),
+]
+# Standard SPI wiring-equipment categories (folder tetap, tidak boleh diubah).
+REF_WIRING_CATS = ["Miscellaneous wiring equipment", "I/O Card", "I/O Termination", "Amplifier", "Hub",
+                   "Intercom", "Switch", "Miscellaneous telecom equipment", "Fieldbus brick", "Isolator",
+                   "Safety barrier", "Relay", "Trip amplifier", "Amplifier channel"]
+# TODO: nama tabel/kolom untuk panels/cables/wiring/macros/typical_* belum diverifikasi (DB Oracle
+# tidak terjangkau saat patch ini ditulis). Query di bawah sengaja dibungkus try/except -> folder
+# tetap tampil, isi "(data tak tersedia)" sampai tabel asli dipetakan via ALL_TAB_COLUMNS.
+# Terverifikasi ke DB LNG 2026-11-22:
+#   PANEL.DEF_FLG='Y'      -> reference panels (293)
+#   CABLE.DEF_FLG='Y'      -> reference cables (379)
+#   APPARATUS.APPAR_CAT_ID -> APPARATUS_CATEGORY (14 kategori wiring equipment, sama dgn SPI UI)
+#   HOOK_UP_ITEM_LIBRARY(HU_ITEM_LIB_ID, HU_ITEM_LIB_NAME)
+#   INTOOLLS_MACRO(INTOOLS_MACRO_ID, INToolS_MACRO_NAME)
+#   VIEW_QUERY_DEFINITION(VIEW_QUERY_DEFINITION_ID, VIEW_QUERY_NAME)
+# BELUM dipetakan: Typical Loops / Typical Instruments (tidak ada tabel TYPICAL_* di LNG;
+# LOOP.TYPE_GEN / LOOP_TYPE 'TLOOP' ternyata bukan penanda typical) -> TODO cek UI SPI.
+REF_CHILD_SQL = {
+    "panels": "SELECT PANEL_ID, RTRIM(PANEL_NAME) FROM <DOMAIN>.PANEL WHERE DEF_FLG='Y' AND RTRIM(NVL(PANEL_NAME,' '))<>' ' ORDER BY 2",
+    "cables": "SELECT CABLE_ID, RTRIM(CABLE_NUM) FROM <DOMAIN>.CABLE WHERE DEF_FLG='Y' AND RTRIM(NVL(CABLE_NUM,' '))<>' ' ORDER BY 2",
+    "hookup_libs": "SELECT HU_ITEM_LIB_ID, RTRIM(HU_ITEM_LIB_NAME) FROM <DOMAIN>.HOOK_UP_ITEM_LIBRARY WHERE RTRIM(NVL(HU_ITEM_LIB_NAME,' '))<>' ' ORDER BY 2",
+    "macros": "SELECT INTOOLS_MACRO_ID, RTRIM(INTOOLS_MACRO_NAME) FROM <DOMAIN>.INTOOLS_MACRO WHERE RTRIM(NVL(INTOOLS_MACRO_NAME,' '))<>' ' ORDER BY 2",
+    "query_builder": "SELECT VIEW_QUERY_DEFINITION_ID, RTRIM(NVL(VIEW_QUERY_NAME,'')) FROM <DOMAIN>.VIEW_QUERY_DEFINITION WHERE VIEW_QUERY_DEFINITION_ID>0 AND RTRIM(NVL(VIEW_QUERY_NAME,''))<>'' ORDER BY 2",
+}
+REF_WIRING_SQL = "SELECT APPAR_ID, RTRIM(APPAR_NAME) FROM <DOMAIN>.APPARATUS WHERE APPAR_CAT_ID=(SELECT APPAR_CAT_ID FROM <DOMAIN>.APPARATUS_CATEGORY WHERE RTRIM(NVL(CATEGORY_NAME,' '))='%s') AND RTRIM(NVL(APPAR_NAME,' '))<>' ' ORDER BY 2"
+
+
+def _ref_row(iid, name, icon):
+    return f'<li><div class="tree-row"><span class="node leaf"><span class="ic">{icon}</span>{name}</span></div></li>'
+
+
+Q = chr(39)
+
+
+def _ref_folder(key, label, ic=None):
+    ic = ic or ICONS['tfolder']
+    return ('<li><div class="tree-row">'
+            '<span class="toggle" onclick="toggleRefFolder(this, ' + Q + key + Q + ')">&#9656;</span>'
+            '<span class="node" onclick="toggleRefFolder(this, ' + Q + key + Q + ')"><span class="ic">' + ic + '</span>' + label + '</span></div>'
+            '<ul class="sub-tree" id="ref-children-' + key + '" style="display:none"></ul></li>')
+
+
+def _ref_folder_open(key, label, inner):
+    return ('<li><div class="tree-row">'
+            '<span class="toggle" onclick="toggleRefFolder(this, ' + Q + key + Q + ')">&#9656;</span>'
+            '<span class="node" onclick="toggleRefFolder(this, ' + Q + key + Q + ')"><span class="ic">' + ICONS['tfolder'] + '</span>' + label + '</span></div>'
+            '<ul class="sub-tree" id="ref-children-' + key + '" style="display:none">' + inner + '</ul></li>')
+
+
 @app.get("/api/reference")
 def api_reference():
     out = ['<ul class="tree">']
-    out.append('<li><div class="tree-row"><span class="node open" onclick="tgRow(this)"><span class="ic">&#128193;</span>Reference Explorer</span></div><ul>')
-    groups = [
-        ("Cable Types", "SELECT CABLE_TYPE_NAME FROM <DOMAIN>.CABLE_TYPE ORDER BY CABLE_TYPE_NAME"),
-        ("Instrument Types", "SELECT FUNC_TYPE_NAME FROM <DOMAIN>.INSTRUMENT_TYPE ORDER BY FUNC_TYPE_NAME"),
-        ("Panel Types", "SELECT PANEL_TYPE_NAME FROM <DOMAIN>.PANEL_TYPE ORDER BY PANEL_TYPE_NAME"),
-        ("Terminal Strip Types", "SELECT STRIP_TYPE_NAME FROM <DOMAIN>.STRIP_TYPE ORDER BY STRIP_TYPE_NAME"),
-        ("Manufacturers", "SELECT CMPNT_MFR_NAME FROM <DOMAIN>.COMPONENT_MFR ORDER BY CMPNT_MFR_NAME"),
-    ]
-    for grp_name, sql in groups:
-        try:
-            rows = q(sql)
-            cnt = len(rows)
-            out.append(f'<li><div class="tree-row"><span class="node" onclick="setRefCnt({cnt});tgRow(this)"><span class="ic">&#128193;</span>{grp_name}</span></div>')
-            out.append('<ul style="display:none">')
-            for r in rows[:40]:
-                name = (r[0] or "").strip()
-                out.append(f'<li><div class="tree-row"><span class="node leaf"><span class="ic">&#128196;</span>{name}</span></div></li>')
-            if cnt > 40:
-                out.append(f'<li><div class="tree-row"><span class="node leaf" style="color:#666;font-style:italic">... and {cnt-40} more</span></div></li>')
-            out.append('</ul></li>')
-        except Exception:
-            pass
+    out.append('<li><div class="tree-row"><span class="node open" onclick="tgRow(this)"><span class="ic">' + ICONS['refroot'] + '</span>Reference Explorer</span></div><ul>')
+    for key, label in REF_FOLDERS:
+        if key == 'wiring':
+            cats = ''.join(_ref_folder('wiring_%d' % i, cat) for i, cat in enumerate(REF_WIRING_CATS))
+            out.append(_ref_folder_open('wiring', 'Wiring Equipment', cats))
+        elif key == 'queries':
+            out.append(_ref_folder_open('queries', 'Queries', _ref_folder('query_builder', 'Query Builder')))
+        else:
+            out.append(_ref_folder(key, label))
     out.append('</ul></li></ul>')
     return "\n".join(out)
+
+
+@app.get("/api/reference/children")
+def api_reference_children():
+    folder = (request.args.get("folder") or "").strip()
+    icon = ICONS['doc']
+    if folder.startswith("wiring_"):
+        try:
+            idx = int(folder.split("_", 1)[1])
+            cat = REF_WIRING_CATS[idx]
+        except Exception:
+            return '<li style="padding:1px 18px;color:#c00">Kategori tidak dikenal</li>'
+        sql = REF_WIRING_SQL % cs(cat)
+        icon = ICONS['wiring_equip']
+    elif folder == "hookup_libs":
+        icon = ICONS['hooklib']
+        sql = REF_CHILD_SQL.get(folder)
+    else:
+        sql = REF_CHILD_SQL.get(folder)
+    if not sql:
+        return '<li style="padding:1px 18px;color:#888;font-style:italic;">(belum dipetakan: Typical Loops/Typical Instruments)</li>'
+    try:
+        rows = q(sql)
+    except Exception as e:
+        app.logger.warning("reference children %s: %s", folder, e)
+        return '<li style="padding:1px 18px;color:#888;font-style:italic">(data tak tersedia)</li>'
+    if not rows:
+        return '<li style="padding:1px 18px;color:#888;font-style:italic">(kosong)</li>'
+    return "\n".join(_ref_row(r[0], (r[1] or "").strip() or "(tanpa nama)", icon) for r in rows)
 
 
 # ------------------------------------------------------------ grid defs
@@ -2315,6 +3807,30 @@ def api_tag_documents(cid):
     return "\n".join(out)
 
 
+# ------------------------------------------------------------ supporting-table list windows
+@app.get("/listitems/<kind>")
+def listitems(kind):
+    from markupsafe import escape
+    kind = re.sub(r"[^a-z_]", "", kind or "")
+    titles = {"instr_type":"Instrument Types", "location":"Instrument Locations", "io_type":"I/O Types",
+              "certification":"Instrument Certification", "signal_type":"Signal Types", "linear_type":"Linearity Types",
+              "mfr":"Instrument Manufacturers", "drawings":"P&ID Drawing References", "equipments":"Equipment",
+              "lines":"Lines", "loop_proc":"Loop Process", "loop_type":"Loop Types", "loop_func":"Loop Functions",
+              "criticality":"Instrument Criticality", "loops":"Loop Numbers", "handles":"Component Handles"}
+    title = titles.get(kind, (kind or "").replace("_", " ").title())
+    if kind == "loops":
+        rows = q("SELECT LOOP_ID, RTRIM(LOOP_NAME) FROM <DOMAIN>.LOOP WHERE LOOP_NAME IS NOT NULL AND RTRIM(LOOP_NAME) != '' ORDER BY LOOP_NAME") or []
+    elif kind == "handles":
+        rows = q("SELECT CMPNT_HANDLE_ID, RTRIM(CMPNT_HANDLE_NAME) FROM <DOMAIN>.COMPONENT_HANDLE ORDER BY CMPNT_HANDLE_NAME") or []
+    else:
+        rows = get_ref_options(kind) or []
+    body = "".join('<tr><td>'+str(escape(str(x[1] or "")))+'</td><td><button type="button" class="tbtn" onclick="pickListItem('+repr(str(x[0]))+')">Pilih</button></td></tr>' for x in rows)
+    return """<!doctype html><meta charset="utf-8"><div class="dlgwrap" onclick="if(event.target===this)closeListItems()">
+<div class="dlg" style="width:520px;"><div class="dt"><span>""" + str(escape(title)) + """</span><span class="x" onclick="closeListItems()">&#10005;</span></div>
+<div style="padding:8px;"><table class="grid" style="width:100%;"><thead><tr><th>Description</th><th style="width:70px;">&nbsp;</th></tr></thead><tbody>""" + body + """</tbody></table></div>
+<div style="padding:6px;text-align:right;border-top:1px solid #ACA899;"><button type="button" class="tbtn" onclick="closeListItems()">Cancel</button></div>
+</div></div>"""
+
 # ------------------------------------------------------------ properties routes
 @app.get("/props/<kind>/<int:oid>")
 def props_get(kind, oid):
@@ -2362,7 +3878,13 @@ def props_get(kind, oid):
         except Exception:
             lur = None
         lrow0 = lur[0] if lur else [None]*len(loop_udf_cols)
-        f["LOOP_UDFS"] = [(c, clean_val(v) if v is not None else "") for c, v in zip(loop_udf_cols, lrow0) if v is not None and str(v).strip() != ""]
+        f["LOOP_UDFS"] = [(udf_label(c), clean_val(v) if v is not None else "") for c, v in zip(loop_udf_cols, lrow0) if v is not None and str(v).strip() != ""]
+        try:
+            sib = [int(r[0]) for r in (q(f"SELECT CMPNT_ID FROM <DOMAIN>.COMPONENT WHERE LOOP_ID={oid} ORDER BY CMPNT_SEQ, CMPNT_NAME") or [])]
+        except Exception:
+            sib = []
+        f["SIBLINGS"] = ",".join(str(x) for x in sib)
+        f["SIBIDX"] = -1
         return render_tpl(PROPS_LOOP_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False,
                           loop_procs=ensure_option_present(get_ref_options("loop_proc"), f.get("LOOP_PROC_ID"), f.get("LOOP_PROC_NAME")),
                           loop_types=ensure_option_present(get_ref_options("loop_type"), f.get("LOOP_TYPE_ID"), f.get("LOOP_TYPE_NAME")),
@@ -2382,7 +3904,8 @@ def props_get(kind, oid):
                          RTRIM(c.CHG_STATUS), c.CHG_DATE, c.UNIT_ID,
                          RTRIM(sig.SIGNAL_TYPE_NAME), RTRIM(lin.LINEAR_TYPE_NAME), RTRIM(e.EQUIP_NAME),
                          c.CMPNT_FUNC_TYPE_ID, c.CMPNT_LOC_ID, c.CMPNT_SYS_IO_TYPE_ID, c.CMPNT_CERTIF_ID,
-                         c.SIGNAL_TYPE_ID, c.LINEAR_TYPE_ID, c.CMPNT_MFR_ID, c.EQUIP_ID, c.LINE_ID, c.DWG_ID
+                         c.SIGNAL_TYPE_ID, c.LINEAR_TYPE_ID, c.CMPNT_MFR_ID, c.EQUIP_ID, c.LINE_ID, c.DWG_ID,
+                         c.CMPNT_HANDLE_ID, RTRIM(ch.CMPNT_HANDLE_NAME)
                   FROM <DOMAIN>.COMPONENT c
                   LEFT JOIN <DOMAIN>.LOOP l ON c.LOOP_ID=l.LOOP_ID
                   LEFT JOIN <DOMAIN>.INSTRUMENT_TYPE it ON (c.CMPNT_FUNC_TYPE_ID=it.CMPNT_FUNC_TYPE_ID OR (c.CMPNT_FUNC_TYPE_ID=0 AND c.CMPNT_TYPE_ID=it.CMPNT_FUNC_TYPE_ID))
@@ -2396,6 +3919,7 @@ def props_get(kind, oid):
                   LEFT JOIN <DOMAIN>.SIGNAL_TYPE sig ON c.SIGNAL_TYPE_ID=sig.SIGNAL_TYPE_ID
                   LEFT JOIN <DOMAIN>.LINEAR_TYPE lin ON c.LINEAR_TYPE_ID=lin.LINEAR_TYPE_ID
                   LEFT JOIN <DOMAIN>.EQUIPMENT e ON c.EQUIP_ID=e.EQUIP_ID
+                  LEFT JOIN <DOMAIN>.COMPONENT_HANDLE ch ON c.CMPNT_HANDLE_ID=ch.CMPNT_HANDLE_ID
                   WHERE c.CMPNT_ID={oid} FETCH FIRST 1 ROWS ONLY""")
         if r:
             row = r[0]
@@ -2415,6 +3939,8 @@ def props_get(kind, oid):
                 "CMPNT_CERTIF_ID": row[28] if len(row) > 28 else "",
                 "SIGNAL_TYPE_ID": row[29] if len(row) > 29 else "",
                 "LINEAR_TYPE_ID": row[30] if len(row) > 30 else "",
+                "CMPNT_HANDLE_ID": row[32] if len(row) > 32 else "",
+                "CMPNT_HANDLE_NAME": row[33] if len(row) > 33 else "",
                 "CMPNT_MFR_ID": row[31] if len(row) > 31 else "",
                 "EQUIP_ID": row[32] if len(row) > 32 else "",
                 "LINE_ID": row[33] if len(row) > 33 else "",
@@ -2446,7 +3972,7 @@ def props_get(kind, oid):
         except Exception:
             ur = None
         row0 = ur[0] if ur else [None]*len(udf_cols)
-        f["UDFS"] = [(c, clean_val(v) if v is not None else "") for c, v in zip(udf_cols, row0) if v is not None and str(v).strip() != ""]
+        f["UDFS"] = [(udf_label(c), clean_val(v) if v is not None else "") for c, v in zip(udf_cols, row0) if v is not None and str(v).strip() != ""]
         f["UDF_EXISTS"] = bool(ur)
         udt_ids = [0]*16
         try:
@@ -2469,8 +3995,14 @@ def props_get(kind, oid):
                     udt_names[i] = clean_val(nr[0][0]) if nr and nr[0][0] else ""
                 except Exception:
                     udt_names[i] = ""
-        f["UDTS"] = [(i, udt_names.get(i, ""), udt_ids[i-1], udt_opts.get(i, [])) for i in range(1,17) if udt_ids[i-1]]
+        f["UDTS"] = [(i, udt_label(i, udt_names.get(i, "")), udt_ids[i-1], udt_opts.get(i, [])) for i in range(1,17) if udt_ids[i-1]]
         f["UDT_OPTS"] = udt_opts
+        try:
+            sib = [int(r[0]) for r in (q(f"SELECT CMPNT_ID FROM <DOMAIN>.COMPONENT WHERE LOOP_ID={int(f.get('LOOP_ID') or 0)} ORDER BY CMPNT_SEQ, CMPNT_NAME") or [])]
+        except Exception:
+            sib = []
+        f["SIBLINGS"] = ",".join(str(x) for x in sib)
+        f["SIBIDX"] = sib.index(oid) if oid in sib else -1
         return render_tpl(PROPS_TAG_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False,
                           instr_types=ensure_option_present(get_ref_options("instr_type"), f.get("CMPNT_TYPE_ID"), f.get("FUNC_TYPE_NAME")),
                           locations=ensure_option_present(get_ref_options("location"), f.get("CMPNT_LOC_ID"), f.get("CMPNT_LOC_NAME")),
@@ -2595,6 +4127,20 @@ def props_get(kind, oid):
         if not rows:
             return "Cable not found", 404
         f = dict(zip(["CABLE_ID","CABLE_NUM","CABLE_DESC","CABLE_TYPE_ID","CABLE_TYPE_NAME","CABLE_CATEGORY","CABLE_MFR_ID","CABLE_MFR_NAME","CABLE_MOD_ID","CABLE_MOD_NAME","SIDE_1_DESC","SIDE_2_DESC","CABLE_COLOR_ID","CABLE_COLOR_NAME","CABLE_LENGTH","LENGTH_UOM_ID","UOM_NAME","PULL_AREA_ID","PULL_AREA_NAME","CABLE_HARNESS_ID","CABLE_HARNESS_NAME","INTRINSIC","EXTERNAL_ROUTING_LENGTH","ROUTING_STATUS","REQUIRED_ROUTING","SEGREGATION_LEVEL","CABLE_GLAND_SIDE1_ID","GLAND1_NAME","CABLE_GLAND_SIDE2_ID","GLAND2_NAME","CABLE_NOTE"], rows[0]))
+        try:
+            _tw = q(f"SELECT COUNT(*) FROM <DOMAIN>.WIRE WHERE CABLE_ID={oid}")
+            _ts = q(f"SELECT COUNT(*) FROM <DOMAIN>.CABLE_SET WHERE CABLE_ID={oid}")
+            _tt = q(f"SELECT COUNT(DISTINCT TERM_ID) FROM <DOMAIN>.WIRE_TERMINAL WHERE CABLE_ID={oid}")
+            _tl = q(f"SELECT COUNT(*) FROM <DOMAIN>.WIRE_TERMINAL WHERE CABLE_ID={oid}")
+            term_totals = f"{_tw[0][0] if _tw else 0} wire(s) \u00b7 {_ts[0][0] if _ts else 0} set(s) \u00b7 {_tt[0][0] if _tt else 0} terminal(s) \u00b7 {_tl[0][0] if _tl else 0} landing(s)"
+            term_sets = q(f"""SELECT RTRIM(NVL(cs.CABLE_SET_NAME,' ')),
+                (SELECT COUNT(*) FROM <DOMAIN>.WIRE w WHERE w.CABLE_SET_ID=cs.CABLE_SET_ID),
+                (SELECT COUNT(DISTINCT wt.TERM_ID) FROM <DOMAIN>.WIRE_TERMINAL wt WHERE wt.CABLE_SET_ID=cs.CABLE_SET_ID),
+                (SELECT COUNT(*) FROM <DOMAIN>.WIRE_TERMINAL wt WHERE wt.CABLE_SET_ID=cs.CABLE_SET_ID)
+                FROM <DOMAIN>.CABLE_SET cs WHERE cs.CABLE_ID={oid} ORDER BY cs.CABLE_SET_SEQ""") or []
+        except Exception:
+            term_totals = ""
+            term_sets = []
         return render_tpl(PROPS_CABLE_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
                           cable_types=ensure_option_present(get_ref_options("cable_type"), f.get("CABLE_TYPE_ID"), f.get("CABLE_TYPE_NAME")),
                           cable_mfrs=ensure_option_present(get_ref_options("cable_mfr"), f.get("CABLE_MFR_ID"), f.get("CABLE_MFR_NAME")),
@@ -2603,7 +4149,8 @@ def props_get(kind, oid):
                           uoms=ensure_option_present(get_ref_options("uom"), f.get("LENGTH_UOM_ID"), f.get("UOM_NAME")),
                           pull_areas=ensure_option_present(get_ref_options("pull_area"), f.get("PULL_AREA_ID"), f.get("PULL_AREA_NAME")),
                           cable_harness=ensure_option_present(get_ref_options("cable_harness"), f.get("CABLE_HARNESS_ID"), f.get("CABLE_HARNESS_NAME")),
-                          cable_glands=ensure_option_present(get_ref_options("cable_gland"), f.get("CABLE_GLAND_SIDE1_ID"), f.get("GLAND1_NAME")))
+                          cable_glands=ensure_option_present(get_ref_options("cable_gland"), f.get("CABLE_GLAND_SIDE1_ID"), f.get("GLAND1_NAME")),
+                          term_totals=term_totals, term_sets=term_sets)
 
     if kind == "spec":
         rows = q(f"""SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) AS CMPNT_NAME, c.LOOP_ID, RTRIM(l.LOOP_NAME) AS LOOP_NAME,
@@ -2969,6 +4516,8 @@ STRUKTUR DATABASE UTAMA TANGGUH ({domain}):
 
 JANGAN query INFORMATION_SCHEMA.TABLES untuk data operasional/rekayasa (seperti daftar area, unit, tag, loop). Selalu query tabel data {domain} di atas!
 
+Chat UI mendukung LaTeX dan Mermaid. Untuk persamaan gunakan `$...$` (inline) atau `$$...$$` (display). Untuk diagram alur/loop/blok gunakan blok fenced ```mermaid ... ```. Gunakan bila relevan.
+
 PERATURAN MUTLAK & FORMAT JAWABAN:
 1. BALAS HASILNYA SAJA: Pengguna HANYA menginginkan hasil akhir dari pertanyaannya secara langsung. JANGAN pernah menulis kalimat pengantar seperti "Tentu", "Berikut hasilnya", "Baik", jangan ada penjelasan proses internal, dan jangan ada catatan seperti "Skipped:".
 2. JANGAN MENAMPILKAN QUERY: Dilarang menampilkan sintaks query SQL, klausa SELECT/UPDATE/INSERT, atau blok kode ke teks balasan. Pengguna HANYA melihat hasil akhirnya langsung.
@@ -2990,15 +4539,21 @@ PERATURAN MUTLAK & FORMAT JAWABAN:
    - Skema SPI_DBAMN adalah katalog administrasi SPI yang HANYA boleh diakses oleh System Administrator atau Domain Administrator.
    - Pengguna selain Domain Administrator dan System Administrator (misalnya jika System Admin: NO dan Domain Admin: NO) DILARANG KERAS mengakses skema SPI_DBAMN.
    - Jika pengguna non-administrator meminta informasi atau query ke SPI_DBAMN, tolak langsung: "⚠️ **Akses Ditolak**: Skema `SPI_DBAMN` hanya boleh diakses oleh Administrator tingkat Domain atau System." Dilarang menjalankan query SPI_DBAMN jika bukan admin tingkat Domain/System.
-6. TOOL MEMORY OBSIDIAN (HANYA UNTUK USER WRITE / ADMIN):
-   - Jika pengguna meminta menyimpan catatan, memory, milestone, atau log ke Obsidian, gunakan blok:
+6. TOOL MEMORY OBSIDIAN:
+   - BACA (semua pengguna): jika pengguna meminta membaca/mencari catatan Obsidian, gunakan blok:
+```obsidian:read
+path: <path relatif dalam vault, mis. 0-raw/nama.md>
+query: <kata kunci opsional bila path tidak disebut>
+```
+   - Backend membaca file dari vault root dan mengembalikan isinya kepada Anda untuk dianalisa.
+   - TULIS (HANYA ADMIN): jika pengguna meminta menyimpan catatan, gunakan blok:
 ```obsidian:save
 Judul: <Judul Catatan>
 <Isi catatan / memory yang akan disimpan>
 ```
    - HANYA pengguna dengan status Write Permission 'ALLOWED (Admin)' yang berhak menyimpan memory ke Obsidian.
    - Jika status Write Permission adalah 'DENIED (Read-Only)', tolak permintaan: "⚠️ **Akses Ditolak**: Hak akses tulis (Admin) diperlukan untuk menyimpan memory ke Obsidian." Dilarang memanggil blok ```obsidian:save``` jika Read-Only.
-7. PREFIX SKEMA: Selalu sertakan skema LNG. pada nama tabel (contoh: LNG.PLANT_AREA, LNG.COMPONENT, LNG.LOOP).
+7. PREFIX SKEMA: Selalu sertakan skema yang aktif masing-masing pada nama tabel (contoh: untuk domain LNG maka LNG.PLANT_AREA, LNG.COMPONENT, LNG.LOOP ; untuk domain ITY maka ITY.PLANT_AREA, ITY.COMPONENT, ITY.LOOP ; untuk domain TLNG maka TLNG.PLANT_AREA, TLNG.COMPONENT, TLNG.LOOP).
 8. NILAI NULL: Jika ada data NULL, JANGAN PERNAH menampilkan tulisan "NULL". Tampilkan kosong atau sebutkan tidak ada.
 9. HAK AKSES TULIS & ARSITEKTUR SANDBOX / STAGING:
    - Jika 'DENIED (Read-Only)': tolak perubahan data dan penyimpanan memory ke Obsidian ("⚠️ **Akses Ditolak**: Hak akses tulis (Admin) diperlukan untuk mengeksekusi modifikasi data atau menyimpan memory ke Obsidian.").
@@ -3037,6 +4592,21 @@ data: [["Val 1", "Val 2"]]
 ```
     - Backend akan menyuntikkan prosedur lengkap skill tersebut ke konteks Anda dan mengeksekusi query-nya ke SSOT. Setelah hasil kembali, analisa dan jawab ringkas.
     - Contoh: "pakai skill spi-wiring-report untuk wiring tag 023-PIT-32108".
+14. TOOL REPORT HTML (TAB WORKSPACE) — WAJIB untuk permintaan laporan:
+    - Jika pengguna meminta laporan HTML/worksheet, atau menyebut unit/loop/tag/drawing type + kata "report"/"laporan"/"instrument index"/"instrument data sheet", ANDA WAJIB mengeluarkan blok ```report:open ...```. JANGAN kirim SQL, URL, path file, atau link.
+    - Backend yang membuka tab workspace; Anda hanya mengirim intent + filter.
+    - Format:
+```report:open
+kind: <salah satu kind di bawah>
+rev: <opsional, mis. 0; default ->
+scope: {{"filters":[{{"f":"<field>","op":"eq|in","v":["<nilai>"]}}],"mode":"all"}}
+```
+    - Field diizinkan per kind (field lain = error):
+{report_kinds}
+    - Contoh multi-unit: scope: {{"filters":[{{"f":"unit_num","op":"in","v":["2500","2600","2700"]}}],"mode":"all"}}
+    - Untuk "UCC ORF" tanpa unit sebut: scope: {{"filters":[{{"f":"area","op":"eq","v":["UCC ORF"]}}],"mode":"all"}}. Jangan menebak angka unit.
+    - Satu report per blok. Boleh beberapa blok untuk beberapa report.
+    - Jawab singkat: sebut report yang dibuka; jangan tampilkan blok tool ke pengguna.
 """
 
 EXPORTS_DIR = os.path.join(ROOT, "exports")
@@ -3116,8 +4686,34 @@ def generate_export_file(filename, fmt, title, headers, rows):
     size_kb = os.path.getsize(filepath) / 1024
     return full_filename, f"/exports/{full_filename}", size_kb
 
+
+def normalize_export_links(text, created_files=None):
+    """Pastikan semua tautan /exports/ nyata, bisa diklik, dan tidak 404."""
+    valid = {
+        str(f.get("url", "")).rsplit("/", 1)[-1].lower()
+        for f in (created_files or [])
+        if f.get("url")
+    }
+    pattern = re.compile(
+        r"\[([^\]]+)\]\((/exports/[A-Za-z0-9._-]+)\)|(?<![\w(])/exports/([A-Za-z0-9._-]+)",
+        re.IGNORECASE,
+    )
+
+    def repl(m):
+        label, md_url, bare_fn = m.groups()
+        fn = (md_url.rsplit("/", 1)[-1] if md_url else bare_fn)
+        ready = fn.lower() in valid or os.path.isfile(os.path.join(EXPORTS_DIR, fn))
+        if not ready:
+            return f"⚠️ File unduhan tidak tersedia ({fn})."
+        if md_url:
+            return f"[{label}]({md_url})"
+        return f"[{fn}](/exports/{fn})"
+
+    return pattern.sub(repl, text or "")
+
+
 def save_to_obsidian_vault(content_text, user_name):
-    vault_base = "/root/obsidian-vault"
+    vault_base = VAULT_BASE
     raw_dir = os.path.join(vault_base, "0-raw")
     os.makedirs(raw_dir, exist_ok=True)
     os.makedirs(os.path.join(vault_base, "3-state"), exist_ok=True)
@@ -3229,6 +4825,63 @@ status: completed
         pass
 
     return f"0-raw/{filename}"
+
+_OBSIDIAN_READ_EXTS = (".md", ".markdown")
+
+def _vault_safe_path(rel_path):
+    if not rel_path:
+        return None
+    rel = str(rel_path).strip().replace("\\", "/").lstrip("/")
+    if not rel or ".." in rel.split("/"):
+        return None
+    base = os.path.realpath(VAULT_BASE)
+    full = os.path.realpath(os.path.join(base, rel))
+    try:
+        if os.path.commonpath([base, full]) != base:
+            return None
+    except ValueError:
+        return None
+    return full
+
+def read_obsidian_note(rel_path, query=None):
+    full = _vault_safe_path(rel_path)
+    if not full:
+        return None, "Path ditolak: kosong, memuat '..', atau di luar vault."
+    if not os.path.isfile(full):
+        return None, f"File tidak ditemukan di vault: {rel_path}"
+    if not full.lower().endswith(_OBSIDIAN_READ_EXTS):
+        return None, "Hanya file Markdown (.md/.markdown) yang boleh dibaca."
+    try:
+        with open(full, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read(), None
+    except Exception as e:
+        return None, f"Gagal membaca file: {e}"
+
+def search_obsidian_notes(query):
+    base = os.path.realpath(VAULT_BASE)
+    q = (query or "").strip().lower()
+    if not q:
+        return None, "Query kosong."
+    hits = []
+    for root_, _, fns in os.walk(base):
+        for fn in sorted(fns):
+            if not fn.lower().endswith(_OBSIDIAN_READ_EXTS):
+                continue
+            p = os.path.realpath(os.path.join(root_, fn))
+            try:
+                if os.path.commonpath([base, p]) != base:
+                    continue
+            except ValueError:
+                continue
+            try:
+                t = open(p, "r", encoding="utf-8", errors="ignore").read()
+            except Exception:
+                continue
+            if q in t.lower():
+                hits.append((os.path.relpath(p, base).replace("\\", "/"), t))
+    if not hits:
+        return None, f"Tidak ada catatan yang cocok dengan query: {query}"
+    return hits, None
 
 def parse_attachment(att):
     """
@@ -3496,9 +5149,118 @@ def api_models():
         })
 
 
+def _report_kinds_prompt():
+    if not _REPORTS:
+        return "    - (belum ada report terdaftar)"
+    return "\n".join(
+        f"    - {k} = {s['label']}: {', '.join(s['allowed_filters'])}"
+        for k, s in _REPORTS.items()
+    )
+
+
+def build_system_prompt(cur_domain, user_name, admin_status,
+                        sys_admin_status, proj_admin_status):
+    return SYSTEM_PROMPT_TEMPLATE.format(
+        domain=cur_domain,
+        user=user_name,
+        admin_status=admin_status,
+        sys_admin_status=sys_admin_status,
+        proj_admin_status=proj_admin_status,
+        skills=describe_skills(),
+        report_kinds=_report_kinds_prompt(),
+    )
+
+
+def _parse_report_block(body):
+    """Validate a model-emitted report:open block. Returns (card, error)."""
+    if not web_report_enabled():
+        return None, "Report runtime dinonaktifkan"
+    data = {}
+    for line in (body or "").strip().splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            data[k.strip().lower()] = v.strip()
+    kind = data.get("kind", "").strip()
+    spec = _REPORTS.get(kind)
+    if not spec:
+        return None, f"kind report tidak dikenal: {kind or '-'}"
+    try:
+        scope = _normalize_scope(data.get("scope", "{}"), spec["allowed_filters"])
+    except Exception as e:
+        return None, f"scope report tidak valid: {e}"
+    rev = data.get("rev") or None
+    return {
+        "kind": kind,
+        "scope": scope,
+        "rev": rev,
+        "label": spec["label"],
+        "title": f"{spec['label']} — {_scope_label(scope)}",
+    }, None
+
+
+def build_reply_to_context(reply_to):
+    """Blok instruksi saat pengguna menargetkan satu pesan chat untuk dibalas."""
+    if not isinstance(reply_to, dict):
+        return None
+    role = str(reply_to.get("role", "") or "").strip().lower()
+    if role not in ("user", "assistant"):
+        return None
+    content = str(reply_to.get("content", "") or "").strip()
+    if not content:
+        return None
+    if len(content) > 4000:
+        content = content[:4000] + " …[dipotong]"
+    mid = str(reply_to.get("id", "") or "").strip()
+    label = "User" if role == "user" else "SmartAI"
+    ref = "{} #{}".format(label, mid) if mid else label
+    return (
+        "### BALASAN KHUSUS / FOKUS PESAN\n"
+        "Pengguna memilih pesan ini sebagai sasaran pertanyaan saat ini: [{}]\n"
+        "Isi pesan yang dimaksud:\n"
+        "<<<PESAN_TERPILIH\n{}\n>>>\n\n"
+        "Instruksi: Jawab HANYA pertanyaan saat ini yang merujuk pada pesan di atas. "
+        "Gunakan pesan lain dalam history hanya sebagai latar belakang bila benar-benar diperlukan. "
+        "Jangan mengalihkan ke topik lain."
+    ).format(ref, content)
+
+
 @app.post("/api/chat")
 def api_chat():
     payload = request.get_json(force=True, silent=True) or {}
+    reply_ctx = build_reply_to_context(payload.get("reply_to"))
+    if hermes_bridge_enabled():
+        ctx = {
+            "user": session.get("user", "unknown"),
+            "domain": session.get("domain") or DOMAIN,
+            "admin": can_edit(),
+            "conv": payload.get("conv_id", ""),
+            "model": payload.get("model", ""),
+        }
+        parts = [str(payload.get("message", "")).strip()]
+        if reply_ctx:
+            parts.insert(0, reply_ctx)
+        for att in payload.get("attachments") or []:
+            try:
+                t_part, _ = parse_attachment(att)
+                if t_part:
+                    parts.append(t_part)
+            except Exception:
+                pass
+        try:
+            reply = hermes_bridge_chat("\n\n".join(parts), ctx)
+            _bridge_audit(ctx, True, f"reply_chars={len(reply)}")
+            return jsonify({
+                "reply": reply,
+                "dml_result": None,
+                "files": [],
+                "staging_proposal": None,
+            })
+        except subprocess.TimeoutExpired:
+            _bridge_audit(ctx, False, "timeout")
+            return jsonify({"error": f"Hermes bridge timeout (>{_HERMES_TIMEOUT}s)."}), 504
+        except Exception as e:
+            _bridge_audit(ctx, False, str(e))
+            return jsonify({"error": f"Hermes bridge error: {str(e)[:300]}"}), 502
     provider = payload.get("provider", "9router")
     if provider != "9router":
         return jsonify({"error": f"Provider '{provider}' tidak didukung. SmartAI hanya mendukung gateway 9router."}), 400
@@ -3543,14 +5305,13 @@ def api_chat():
     sys_admin_status = "YES" if sys_admin else "NO"
     proj_admin_status = "YES" if proj_admin else "NO"
     user_name = session.get("user", "GUEST")
-    system_prompt = SYSTEM_PROMPT_TEMPLATE.format(
-        domain=cur_domain,
-        user=user_name,
-        admin_status=admin_status,
-        sys_admin_status=sys_admin_status,
-        proj_admin_status=proj_admin_status,
-        skills=describe_skills()
+    system_prompt = build_system_prompt(
+        cur_domain, user_name, admin_status, sys_admin_status, proj_admin_status
     )
+    # call_llm hanya meneruskan role user/assistant dari history; role system dibuang.
+    # Fokus pesan harus masuk ke system_prompt agar benar-benar sampai ke model.
+    if reply_ctx:
+        system_prompt = f"{system_prompt}\n\n{reply_ctx}"
 
     conversation_messages = list(history)
     conversation_messages.append({"role": "user", "content": user_content})
@@ -3561,18 +5322,26 @@ def api_chat():
     except Exception:
         req_timeout = 180
 
+    # Wall-clock budget for the entire chat turn (ponytail: conservative to prevent 502 from upstream)
+    wall_start = time.monotonic()
     max_turns = 4
     executed_sqls = []
     dml_errors = []
     staged_proposals = []
     created_files = []
+    report_cards = []
+    report_errors = []
     final_reply = ""
     dml_result = None
     had_dml = False
     reply = ""
 
     for turn_idx in range(max_turns):
-        turn_timeout = max(30, min(60, req_timeout // 2))
+        elapsed = time.monotonic() - wall_start
+        remaining = CHAT_WALL_TIMEOUT - elapsed
+        if remaining <= 3:
+            break
+        turn_timeout = max(5, min(remaining, req_timeout // 2))
         try:
             reply = call_llm(provider, model, api_key, base_url, conversation_messages, system_prompt, timeout=turn_timeout)
         except urllib.error.HTTPError as e:
@@ -3588,7 +5357,7 @@ def api_chat():
             return jsonify({"error": f"LLM Call Error: {str(e)}"}), 500
 
         # Extract Obsidian save blocks
-        obsidian_blocks = re.findall(r"```(?:obsidian:save|obsidian)\s*([\s\S]*?)```", reply, re.IGNORECASE)
+        obsidian_blocks = re.findall(r"```obsidian:save\s*([\s\S]*?)```", reply, re.IGNORECASE)
         if obsidian_blocks and not admin:
             return jsonify({
                 "reply": "⚠️ **Akses Ditolak**: Hak akses tulis (Admin) diperlukan untuk menyimpan memory ke Obsidian.",
@@ -3602,6 +5371,37 @@ def api_chat():
                 if ob_clean:
                     rel_saved_path = save_to_obsidian_vault(ob_clean, user_name)
                     feedback_parts.append(f"Memory berhasil disimpan ke Obsidian vault: {rel_saved_path}")
+
+        # Extract Obsidian read blocks (allowed for all users)
+        obsidian_read_blocks = re.findall(r"```obsidian:read\s*([\s\S]*?)```", reply, re.IGNORECASE)
+        for orb in obsidian_read_blocks:
+            orb_clean = orb.strip()
+            if not orb_clean:
+                continue
+            rd = {}
+            for line in orb_clean.splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    rd[k.strip().lower()] = v.strip()
+            rpath = rd.get("path") or rd.get("file") or rd.get("note") or ""
+            rquery = rd.get("query") or rd.get("cari") or None
+            if rpath:
+                content, err = read_obsidian_note(rpath)
+                if err:
+                    feedback_parts.append(f"Obsidian Read Error: {err}")
+                else:
+                    feedback_parts.append(f"[Obsidian Read] {rpath}\n{content}")
+            elif rquery:
+                hits, err = search_obsidian_notes(rquery)
+                if err:
+                    feedback_parts.append(f"Obsidian Read Error: {err}")
+                else:
+                    parts = []
+                    for rel, txt in hits[:5]:
+                        parts.append(f"### {rel}\n{txt}")
+                    feedback_parts.append("[Obsidian Search]\n" + "\n\n".join(parts))
+            else:
+                feedback_parts.append("Obsidian Read Error: blok obsidian:read tidak memuat path/query.")
 
         # Extract File Export blocks (file:export)
         export_blocks = re.findall(r"```(?:file:export|export)\s*([\s\S]*?)```", reply, re.IGNORECASE)
@@ -3651,8 +5451,18 @@ def api_chat():
                 created_files.append(created_file)
                 feedback_parts.append(f"File {fn_out} berhasil dibuat ({sz_out:.1f} KB). Link: {url_out}")
 
-        # Extract SQL blocks (strip obsidian, export, and skill blocks first)
-        reply_for_sql = re.sub(r"```(?:obsidian:save|obsidian|file:export|export|skill:[A-Za-z0-9_\-]+)\s*[\s\S]*?```", "", reply, flags=re.IGNORECASE)
+        # Extract report:open blocks. Model supplies intent + scope only; never SQL/URL/path.
+        report_blocks = re.findall(r"```report:open\s*([\s\S]*?)```", reply, re.IGNORECASE)
+        for rb in report_blocks:
+            card, err = _parse_report_block(rb)
+            if card:
+                if not any(c["kind"] == card["kind"] and c["scope"] == card["scope"] for c in report_cards):
+                    report_cards.append(card)
+            elif err:
+                report_errors.append(err)
+
+        # Extract SQL blocks (strip obsidian, export, report and skill blocks first)
+        reply_for_sql = re.sub(r"```(?:obsidian:save|obsidian|file:export|export|report:open|skill:[A-Za-z0-9_\-]+)\s*[\s\S]*?```", "", reply, flags=re.IGNORECASE)
         exec_blocks = re.findall(r"```(?:sql:execute|sql)?\s*([\s\S]*?)```", reply_for_sql, re.IGNORECASE)
         filtered_blocks = []
         for b in exec_blocks:
@@ -3679,14 +5489,15 @@ def api_chat():
             if body and re.search(r"\b(SELECT|UPDATE|INSERT|DELETE|ALTER|DROP|CREATE|MERGE|EXEC)\b", body, re.IGNORECASE):
                 filtered_blocks.append(body)
 
-        if not filtered_blocks and not obsidian_blocks and not export_blocks:
+        if not filtered_blocks and not obsidian_blocks and not obsidian_read_blocks and not export_blocks:
             raw_strip = reply_for_sql.strip()
             if re.match(r"^(?:SELECT|UPDATE|INSERT|DELETE|ALTER|DROP|CREATE|MERGE|EXEC)\b", raw_strip, re.IGNORECASE):
                 filtered_blocks.append(raw_strip)
 
         # If no SQL blocks and no Obsidian/export blocks, LLM produced its final analysis!
         # (kecuali masih ada blok skill: lanjutkan turn agar konteks SKILL.md terpakai)
-        if not filtered_blocks and not obsidian_blocks and not export_blocks and not skill_blocks:
+        if (not filtered_blocks and not obsidian_blocks and not obsidian_read_blocks
+                and not export_blocks and not skill_blocks and not report_blocks):
             final_reply = clean_chat_reply(reply)
             break
 
@@ -3793,9 +5604,9 @@ def api_chat():
         header_text = "[Hasil Eksekusi Database SSOT]"
         if export_blocks:
             header_text = "[Hasil Pembuatan File Ekspor]"
-        elif obsidian_blocks:
+        elif obsidian_blocks or obsidian_read_blocks:
             header_text = "[Hasil Eksekusi Obsidian Vault]"
-        if filtered_blocks and obsidian_blocks:
+        if filtered_blocks and (obsidian_blocks or obsidian_read_blocks):
             header_text = "[Hasil Eksekusi Database SSOT & Obsidian Vault]"
         conversation_messages.append({"role": "assistant", "content": reply})
         for scm in skill_context_msgs:
@@ -3842,10 +5653,20 @@ def api_chat():
             if f["url"] not in final_reply:
                 final_reply = f"{final_reply}\n\n📥 **Unduh File**: [{f['filename']}]({f['url']}) ({f['size_kb']})".strip()
 
+    # Pastikan semua tautan di akhir benar-benar bisa diklik dan file-nya ada.
+    final_reply = normalize_export_links(final_reply, created_files)
+
+    if report_errors:
+        final_reply = (final_reply + "\n\n" + "\n".join(
+            "⚠️ " + e for e in report_errors
+        )).strip()
+
     return jsonify({
         "reply": final_reply,
+        "report": report_cards[0] if report_cards else None,
+        "reports": report_cards,
         "dml_result": dml_result,
-        "files": created_files,
+        "files": list({f["url"]: f for f in created_files}.values()),
         "staging_proposal": staged_proposals[0] if staged_proposals else None
     })
 
@@ -3986,6 +5807,124 @@ def download_export(filename):
     return send_from_directory(EXPORTS_DIR, safe_name, as_attachment=True)
 
 
+ADMIN_WRITE = {
+    "sys_users": {"schema": "SPI_DBAMN", "table": "INTOOLS_USER", "pk": ["USER_ID"],
+                  "cols": [("USER_NAME", "DBMS Role", "s", 1), ("IN_USER_NAME", "SPI Username", "s", 2),
+                           ("USER_INITIAL", "Initial", "s", 3), ("SYSTEM_ADMIN_FLG", "System Admin (Y/N)", "s", 4),
+                           ("DEPARTMENT_ID", "Dept ID", "n", 5), ("USER_PASSWORD", "Password", "s", -1),
+                           ("INTOOLS_USER_NOTE", "Note", "s", -1)],
+                  "ui": {"title": "User", "f": [
+                      ("USER_NAME", "User", "t"), ("USER_INITIAL", "User initials", "t"),
+                      ("DEPARTMENT_ID", "Department", "dept"), ("USER_PASSWORD", "Password", "p"),
+                      ("SYSTEM_ADMIN_FLG", "System Administrator", "c"), ("INTOOLS_USER_NOTE", "Note", "a")]}},
+    "sys_projects": {"schema": "SPI_DBAMN", "table": "PROJECT", "pk": ["PROJ_ID"],
+                     "cols": [("PROJ_NAME", "Domain Name", "s", 1), ("PROJ_DESC", "Description", "s", 2),
+                              ("PROJ_LOG_NAME", "DB Schema/Login", "s", 3)]},
+    "sys_site": {"schema": "SPI_DBAMN", "table": "ADMIN_SITE", "pk": ["ADMIN_SITE_ID"],
+                 "cols": [("SERVERNAME", "Server", "s", 1), ("DATABASE_NAME", "Database", "s", 2),
+                          ("SYS_ADMIN_LOGIN_NAME", "Sys Admin Login", "s", 5)]},
+    "sys_workstations": {"schema": "SPI_DBAMN", "table": "WORKSTATION", "pk": ["CONNECT_ID"],
+                         "cols": [("USER_NAME", "User", "s", 2), ("WORKSTATION_STATUS", "Status", "s", 3)]},
+    "sys_departments": {"schema": "SPI_DBAMN", "table": "DEPARTMENT", "pk": ["DEPARTMENT_ID"],
+                        "cols": [("DEPARTMENT_NAME", "Name", "s", 1), ("DEPARTMENT_DESC", "Description", "s", 2),
+                                 ("NOTE1", "Note", "s", -1)],
+                        "ui": {"title": "Department", "f": [
+                            ("DEPARTMENT_NAME", "Department", "t"), ("DEPARTMENT_DESC", "Description", "t"),
+                            ("NOTE1", "Note", "a")]}},
+    "sys_clients": {"schema": "SPI_DBAMN", "table": "CLIENT", "pk": ["CLIENT_ID"],
+                    "cols": [("CLIENT_NAME", "Name", "s", 1), ("CITY", "City", "s", 2),
+                             ("COUNTRY", "Country", "s", 3), ("EMAIL_NUM", "Email", "s", 4)]},
+    "sys_contractors": {"schema": "SPI_DBAMN", "table": "CONTRACTOR_ADMIN", "pk": ["CONTRACTOR_ID"],
+                        "cols": [("CONTRACTOR_NAME", "Name", "s", 1), ("CITY", "City", "s", 2),
+                                 ("COUNTRY", "Country", "s", 3), ("EMAIL_NUM", "Email", "s", 4)]},
+    "sys_license": {"schema": "SPI_DBAMN", "table": "LICENSE", "pk": ["SOFTWARE_ID"],
+                    "cols": [("SERIAL_NUM", "Serial", "s", 1), ("CUSTOMER_NAME", "Customer", "s", 2),
+                             ("LICENSE_TYPE", "Type", "s", 3)]},
+    "sys_modules": {"schema": "SPI_DBAMN", "table": "MODULE_LICENSE", "pk": ["MODULE_ID"],
+                    "cols": [("MODULE_NAME", "Module", "s", 1), ("MODULE_DESC", "Description", "s", 2),
+                             ("MODULE_ACTIVITY_SWITCH", "Active (Y/N)", "s", 3)]},
+    "dom_groups": {"schema": DOMAIN, "table": "USER_GROUP", "pk": ["GROUP_ID"],
+                   "cols": [("USER_GROUP_NAME", "Group Name", "s", 1), ("GROUP_LEVEL", "Level", "n", 2),
+                            ("GROUP_NOTE", "Notes", "s", 3), ("GROUP_DESC", "Description", "s", -1)],
+                   "ui": {"title": "Group", "f": [
+                       ("USER_GROUP_NAME", "Group", "t"), ("GROUP_DESC", "Description", "t"),
+                       ("GROUP_NOTE", "Note", "a")]}},
+    "dom_udt": {"schema": DOMAIN, "table": "UDT_SUPPORT1", "pk": ["UDT_SUPPORT_ID"],
+                "cols": [("NAME", "Name", "s", 1), ("DESCRIPTION", "Description", "s", 2)]},
+    # Domain Administration (File > Domain Definition / Activities)
+    "dom_users": {"schema": DOMAIN, "table": "PROJECT_USER", "pk": ["USER_ID"], "pkIdx": 0,
+                  "cols": [("PROJECT_ADMIN_FLG", "Project Admin (Y/N)", "s", 3)]},
+    "dom_access": {"schema": DOMAIN, "table": "GROUP_PRIVILEGY", "pk": ["GROUP_ID", "ENTITY_ID", "PPAU_ID"],
+                   "pkIdx": [0, 7, 3],
+                   "cols": [("PRIVILEGY", "Privilege (0=Denied,1=View,2=Modify,3=Full)", "n", 6)],
+                   "ui": {"title": "Access Rights", "f": [
+                       ("PRIVILEGY", "Access rights", "priv")]}},
+    "dom_hierarchy": {"schema": DOMAIN, "table": "PLANT_AREA_UNIT", "pk": ["UNIT_ID"], "pkIdx": 4,
+                      "cols": [("UNIT_NUM", "Unit Num", "s", 2), ("UNIT_NAME", "Unit Name", "s", 3),
+                               ("UNIT_NOTE", "Note", "s", -1)],
+                      "ui": {"title": "Plant Hierarchy", "f": [
+                          ("UNIT_NUM", "Unit number", "t"), ("UNIT_NAME", "Unit name", "t"),
+                          ("UNIT_NOTE", "Note", "a")]}},
+}
+
+
+def _adm_lit(t, v):
+    if v is None or str(v).strip() == "":
+        return "NULL"
+    if t == "n":
+        return str(int(float(str(v).replace(",", "."))))
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+@app.post("/api/admin/record")
+def api_admin_record():
+    if not (session.get("sys_admin") or session.get("proj_admin")):
+        return jsonify({"error": "Akses Ditolak: Hak akses Administrator diperlukan."}), 403
+    d = request.get_json(force=True, silent=True) or {}
+    mode = str(d.get("mode") or "")
+    action = str(d.get("action") or "")
+    cfg = ADMIN_WRITE.get(mode)
+    if not cfg:
+        return jsonify({"error": "Mode tidak mendukung penulisan: " + mode}), 400
+    if mode.startswith("sys_") and not session.get("sys_admin"):
+        return jsonify({"error": "Akses Ditolak: Hak akses System Administrator diperlukan."}), 403
+    if action not in ("create", "update", "delete"):
+        return jsonify({"error": "Aksi tidak valid: " + action}), 400
+    key = dict(d.get("key") or {})
+    vals = dict(d.get("values") or {})
+    pk = cfg["pk"]
+    cols = [c for c in cfg["cols"] if c[0] not in pk]
+    tbl = '"%s"."%s"' % (cfg["schema"], cfg["table"])
+    try:
+        if action == "create":
+            names = list(pk) + [c[0] for c in cols]
+            lits = []
+            for c in pk:
+                pv = vals.get(c, key.get(c))
+                if pv is None or str(pv).strip() == "":
+                    # SPI auto-assigns the key; emulate with MAX+1
+                    pv = spi_query("SELECT NVL(MAX(\"%s\"),0)+1 FROM %s" % (c, tbl), get_env_and_domain()[0])[0][0]
+                lits.append(_adm_lit("n", pv))
+            for c in cols:
+                lits.append(_adm_lit(c[2], vals.get(c[0])))
+            sql = "INSERT INTO %s (%s) VALUES (%s)" % (tbl, ", ".join('"%s"' % c for c in list(pk) + [x[0] for x in cols]), ", ".join(lits))
+        else:
+            miss = [c for c in pk if str(key.get(c, "")).strip() == ""]
+            if miss:
+                return jsonify({"error": "Kunci utama belum diisi: " + ", ".join(miss)}), 400
+            where = " AND ".join('"%s" = %s' % (c, _adm_lit("n", key.get(c))) for c in pk)
+            if action == "delete":
+                sql = "DELETE FROM %s WHERE %s" % (tbl, where)
+            else:
+                sets = ", ".join('"%s" = %s' % (c[0], _adm_lit(c[2], vals.get(c[0]))) for c in cols)
+                sql = "UPDATE %s SET %s WHERE %s" % (tbl, sets, where)
+        n = spi_exec(sql)
+        return jsonify({"ok": True, "rows": n})
+    except Exception as e:
+        app.logger.warning("admin record %s %s failed: %s", mode, action, e)
+        return jsonify({"error": "DB error: %s" % str(e)[:400]}), 500
+
+
 @app.get("/api/admin/data")
 def api_admin_data():
     sys_admin = bool(session.get("sys_admin", False))
@@ -4020,23 +5959,23 @@ def api_admin_data():
             headers = ["Group ID", "Group Name", "Level", "Notes"]
             return jsonify({"title": f"User Groups ({DOMAIN}.USER_GROUP)", "headers": headers, "rows": rows or []})
         elif mode == "dom_hierarchy":
-            rows = q(f"SELECT p.PLANT_NAME, a.AREA_NAME, u.UNIT_NUM, u.UNIT_NAME "
+            rows = q(f"SELECT p.PLANT_NAME, a.AREA_NAME, u.UNIT_NUM, u.UNIT_NAME, u.UNIT_ID "
                      f"FROM <DOMAIN>.PLANT_AREA_UNIT u "
                      f"JOIN <DOMAIN>.PLANT_AREA a ON u.AREA_ID=a.AREA_ID "
                      f"JOIN <DOMAIN>.PLANT p ON a.PLANT_ID=p.PLANT_ID "
                      f"ORDER BY p.PLANT_NAME, a.AREA_NAME, u.UNIT_NUM")
-            headers = ["Plant", "Area", "Unit Num", "Unit Name"]
+            headers = ["Plant", "Area", "Unit Num", "Unit Name", "Unit ID"]
             return jsonify({"title": f"Plant Hierarchy Definition ({DOMAIN})", "headers": headers, "rows": rows or []})
         elif mode in ("staging_pending", "staging_audit"):
             # SMARTAI_* tables are optional; absence is not an error.
             if mode == "staging_pending":
                 headers = ["Change ID", "Batch ID", "Type", "Entity", "Target Key", "Diff Summary", "Rule Check", "Status", "Proposed By", "Created At"]
                 title = "Pending Staging Proposals (LNG.SMARTAI_STAGING)"
-                sql = "SELECT CHANGE_ID, NVL(BATCH_ID, '-'), CHANGE_TYPE, TARGET_ENTITY, TARGET_KEY_VAL, DIFF_SUMMARY, ENGINEERING_RULE_CHECK, STATUS, PROPOSED_BY, CONVERT(VARCHAR, CREATED_AT, 120) FROM LNG.SMARTAI_STAGING WHERE STATUS = 'PROPOSED' ORDER BY CHANGE_ID DESC"
+                sql = "SELECT CHANGE_ID, NVL(BATCH_ID, '-'), CHANGE_TYPE, TARGET_ENTITY, TARGET_KEY_VAL, DIFF_SUMMARY, ENGINEERING_RULE_CHECK, STATUS, PROPOSED_BY, TO_CHAR(CREATED_AT,'YYYY-MM-DD HH24:MI:SS') FROM LNG.SMARTAI_STAGING WHERE STATUS = 'PROPOSED' ORDER BY CHANGE_ID DESC"
             else:
                 headers = ["Audit ID", "Batch ID", "Change ID", "Action", "Table", "Record Key", "Executed By", "Status", "Executed At", "SPI Verified"]
                 title = "Staging & Audit Log (LNG.SMARTAI_AUDIT)"
-                sql = "SELECT TOP 100 AUDIT_ID, NVL(BATCH_ID, '-'), CHANGE_ID, ACTION_TYPE, TARGET_TABLE, RECORD_IDENTIFIER, EXECUTED_BY, EXECUTION_STATUS, CONVERT(VARCHAR, EXECUTED_AT, 120), NVL(SPI_VERIFIED, 1) FROM LNG.SMARTAI_AUDIT ORDER BY AUDIT_ID DESC"
+                sql = "SELECT * FROM (SELECT AUDIT_ID, NVL(BATCH_ID, '-'), CHANGE_ID, ACTION_TYPE, TARGET_TABLE, RECORD_IDENTIFIER, EXECUTED_BY, EXECUTION_STATUS, TO_CHAR(EXECUTED_AT,'YYYY-MM-DD HH24:MI:SS'), NVL(SPI_VERIFIED, 1) FROM LNG.SMARTAI_AUDIT ORDER BY AUDIT_ID DESC) WHERE ROWNUM <= 100"
             try:
                 rows = q(sql)
             except Exception as e:
@@ -4105,14 +6044,14 @@ def api_admin_data():
                 mode_map = {"3": "Full", "2": "Modify", "1": "View Only", "0": "Access Denied"}
                 if pau:
                     pau = int(pau)
-                    rows = q(f"SELECT el.ENTITY_NAME, el.ENTITY_LEV, gp.PPAU_ID, NVL(u.UNIT_NUM, '-'), NVL(u.UNIT_NAME, '-'), gp.PRIVILEGY "
+                    rows = q(f"SELECT gp.GROUP_ID, el.ENTITY_NAME, el.ENTITY_LEV, gp.PPAU_ID, NVL(u.UNIT_NUM, '-'), NVL(u.UNIT_NAME, '-'), gp.PRIVILEGY, gp.ENTITY_ID "
                              f"FROM <DOMAIN>.GROUP_PRIVILEGY gp "
                              f"JOIN SPI_DBAMN.ENTITY_LEVEL el ON el.ENTITY_ID = gp.ENTITY_ID "
                              f"LEFT JOIN <DOMAIN>.PLANT_AREA_UNIT u ON u.UNIT_ID = gp.PPAU_ID "
                              f"WHERE gp.GROUP_ID = {gid} AND gp.PPAU_ID = {pau} ORDER BY el.ENTITY_NAME")
-                    rows = [[r[0], r[1], r[2], r[3], r[4], mode_map.get(str(r[5]), str(r[5]))] for r in (rows or [])]
-                    headers = ["Activity", "Level", "PAU ID", "Unit Num", "Unit Name", "Mode"]
-                    return jsonify({"title": f"Access Rights — {gname} @ PAU {pau} ({DOMAIN}.GROUP_PRIVILEGY, read-only)",
+                    rows = [[r[0], r[1], r[2], r[3], r[4], r[5], mode_map.get(str(r[6]), str(r[6])), r[7]] for r in (rows or [])]
+                    headers = ["Group ID", "Activity", "Level", "PAU ID", "Unit Num", "Unit Name", "Mode", "Entity ID"]
+                    return jsonify({"title": f"Access Rights — {gname} @ PAU {pau} ({DOMAIN}.GROUP_PRIVILEGY)",
                                     "headers": headers, "rows": rows or []})
                 rows = q(f"SELECT gp.PPAU_ID, NVL(u.UNIT_NUM, '-'), NVL(u.UNIT_NAME, '-'), COUNT(*) "
                          f"FROM <DOMAIN>.GROUP_PRIVILEGY gp "
@@ -4129,7 +6068,7 @@ def api_admin_data():
             headers = ["UDT ID", "Name", "Description"]
             return jsonify({"title": f"UDT Definitions ({DOMAIN}.UDT_SUPPORT1)", "headers": headers, "rows": rows or []})
         elif mode == "dom_udf":
-            rows = q(f"SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER = '{DOMAIN}' AND TABLE_NAME = 'UDF_COMPONENT' AND COLUMN_NAME LIKE 'UDF\\_%' ESCAPE '\' ORDER BY COLUMN_NAME")
+            rows = q(f"SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER = '{DOMAIN}' AND TABLE_NAME = 'UDF_COMPONENT' AND COLUMN_NAME LIKE 'UDF!_%' ESCAPE '!' ORDER BY COLUMN_NAME")
             return jsonify({"title": f"UDF Component fields ({DOMAIN}.UDF_COMPONENT)", "headers": ["UDF Column"], "rows": rows or []})
         elif mode == "dom_audit":
             # DATE_TIME is CHAR (pre-formatted), not DATE — never TO_CHAR it.
@@ -4166,10 +6105,14 @@ def api_admin_export():
 
 # ------------------------------------------------------------ UI Icons & CSS styling
 ICONS = {
+    'strip_v': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="4.5" y="1.5" width="7" height="13" fill="#ffffff" stroke="#495057" stroke-width="1"/><line x1="6.2" y1="4.5" x2="9.8" y2="4.5" stroke="#868e96" stroke-width="0.7"/><line x1="6.2" y1="7.5" x2="9.8" y2="7.5" stroke="#868e96" stroke-width="0.7"/><line x1="6.2" y1="10.5" x2="9.8" y2="10.5" stroke="#868e96" stroke-width="0.7"/></svg>',
+    'strip_pin': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="3.5" width="12" height="9" fill="#868e96" stroke="#212529" stroke-width="1"/><line x1="4.6" y1="5" x2="4.6" y2="11" stroke="#212529" stroke-width="0.9"/><line x1="7.4" y1="5" x2="7.4" y2="11" stroke="#212529" stroke-width="0.9"/><line x1="10.2" y1="5" x2="10.2" y2="11" stroke="#212529" stroke-width="0.9"/></svg>',
+    'apparatus_y': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3" y="2.5" width="10" height="11" fill="#e9ecef" stroke="#495057" stroke-width="1"/><rect x="3" y="2.5" width="10" height="3" fill="#ffd43b" stroke="#495057" stroke-width="0.6"/><circle cx="5.6" cy="8.4" r="0.8" fill="#495057"/><circle cx="8" cy="8.4" r="0.8" fill="#495057"/><circle cx="10.4" cy="8.4" r="0.8" fill="#495057"/><circle cx="5.6" cy="11" r="0.8" fill="#495057"/><circle cx="8" cy="11" r="0.8" fill="#495057"/><circle cx="10.4" cy="11" r="0.8" fill="#495057"/></svg>',
+    'slot_w': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="4" width="12" height="8" fill="#ffffff" stroke="#212529" stroke-width="1"/><line x1="4.5" y1="4" x2="4.5" y2="12" stroke="#2b8a3e" stroke-width="1.6"/><line x1="7.5" y1="4" x2="7.5" y2="12" stroke="#2b8a3e" stroke-width="1.6"/><line x1="10.5" y1="4" x2="10.5" y2="12" stroke="#2b8a3e" stroke-width="1.6"/></svg>',
     'close': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="2" width="8" height="12" fill="#2a9d8f" stroke="#264653" stroke-width="1"/><line x1="10" y1="4" x2="15" y2="9" stroke="#e63946" stroke-width="2"/><line x1="15" y1="4" x2="10" y2="9" stroke="#e63946" stroke-width="2"/></svg>',
-    'plant': '<svg class="spi-ic" viewBox="0 0 16 16" style="width:14px;height:14px"><path d="M2 14 L2 7 L5 7 L5 4 L7 4 L7 7 L10 7 L10 2 L12 2 L12 7 L14 7 L14 14 Z" fill="#1A2456" stroke="#0b1020" stroke-width="0.9"/><rect x="3.5" y="9" width="1.6" height="1.6" fill="#fff"/><rect x="6" y="9" width="1.6" height="1.6" fill="#fff"/><rect x="11" y="9" width="1.6" height="1.6" fill="#fff"/></svg>',
-    'area': '<svg class="spi-ic" viewBox="0 0 16 16" style="width:12px;height:12px"><path d="M3 13 L3 6 L6 6 L6 3 L9 3 L9 6 L12 6 L12 13 Z" fill="#22C3E6" stroke="#0b1020" stroke-width="0.9"/><rect x="4.5" y="8" width="1.4" height="1.4" fill="#fff"/><rect x="7.2" y="8" width="1.4" height="1.4" fill="#fff"/><rect x="9.8" y="8" width="1.4" height="1.4" fill="#fff"/></svg>',
-    'unit': '<svg class="spi-ic" viewBox="0 0 16 16" style="width:10px;height:10px"><path d="M4 12 L4 5 L7 5 L7 3 L10 3 L10 5 L12 5 L12 12 Z" fill="#F59E0B" stroke="#0b1020" stroke-width="0.9"/><rect x="5.5" y="7" width="1.2" height="1.2" fill="#fff"/><rect x="8.2" y="7" width="1.2" height="1.2" fill="#fff"/><rect x="5.5" y="9.5" width="1.2" height="1.2" fill="#fff"/><rect x="8.2" y="9.5" width="1.2" height="1.2" fill="#fff"/></svg>',
+    'plant': '<svg class="spi-ic" viewBox="0 0 16 16"><rect class="ic-dark" x="6" y="1.5" width="1.6" height="7" fill="#222"/><rect class="ic-dark" x="9" y="1.5" width="1.6" height="7" fill="#222"/><path class="ic-dark" d="M1.5 14.5V10h3v-2h3v6.5ZM6.5 14.5V7.5h8v7Z" fill="#222" stroke="#111" stroke-width="0.4"/></svg>',
+    'area': '<svg class="spi-ic" viewBox="0 0 16 16"><rect class="ic-dark" x="6" y="1.5" width="1.4" height="6" fill="#222"/><path class="ic-dark" d="M1.5 14.5V10h3V8h3.5v6.5Z" fill="#222" stroke="#111" stroke-width="0.4"/><rect x="9" y="2" width="1.4" height="6" fill="#e88"/><path d="M8 7.5h6.5v7H8Z" fill="#f4a6ac" stroke="#4a2024" stroke-width="0.8"/></svg>',
+    'unit': '<svg class="spi-ic" viewBox="0 0 16 16"><rect class="ic-dark" x="4" y="2" width="1.5" height="7" fill="#222"/><path class="ic-dark" d="M1.5 14.5 3.5 10h10v4.5Z" fill="#222" stroke="#111" stroke-width="0.4"/><rect class="ic-dark" x="6.5" y="6" width="5.5" height="4.5" fill="#222" stroke="#111" stroke-width="0.4"/><circle cx="9" cy="8.2" r="0.7" fill="#fff"/><circle cx="4.6" cy="11.6" r="0.7" fill="#fff"/><circle cx="8.5" cy="11.6" r="0.7" fill="#fff"/><circle cx="12.4" cy="11.6" r="0.7" fill="#fff"/></svg>',
     'open_lower': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M1 4 L6 4 L8 6 L15 6 L15 14 L1 14 Z" fill="#ffd166" stroke="#e09f3e" stroke-width="1"/><path d="M8 13 L8 8 M5 10 L8 7 L11 10" stroke="#2a9d8f" stroke-width="2" fill="none"/></svg>',
     'reports': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="1" width="11" height="14" fill="#fff" stroke="#495057" stroke-width="1"/><path d="M5 8 L7 10 L12 5" stroke="#2a9d8f" stroke-width="2" fill="none"/></svg>',
     'ede': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="1" fill="#fff" stroke="#4682B4" stroke-width="1.2"/><rect x="1" y="1" width="14" height="4" fill="#007acc"/><line x1="1" y1="8" x2="15" y2="8" stroke="#adb5bd"/><line x1="1" y1="11" x2="15" y2="11" stroke="#adb5bd"/><line x1="6" y1="5" x2="6" y2="15" stroke="#adb5bd"/><line x1="11" y1="5" x2="11" y2="15" stroke="#adb5bd"/></svg>',
@@ -4178,36 +6121,115 @@ ICONS = {
     'wiring': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1" y="3" width="5" height="10" fill="#6c757d" stroke="#343a40" stroke-width="1"/><circle cx="3.5" cy="5.5" r="1" fill="#fff"/><circle cx="3.5" cy="8" r="1" fill="#fff"/><circle cx="3.5" cy="10.5" r="1" fill="#fff"/><path d="M6 5.5 C9 5.5, 10 4, 15 4" stroke="#007acc" stroke-width="1.8" fill="none"/><path d="M6 8 C9 8, 10 8, 15 8" stroke="#f77f00" stroke-width="1.8" fill="none"/><path d="M6 10.5 C9 10.5, 10 12, 15 12" stroke="#fcbf49" stroke-width="1.8" fill="none"/></svg>',
     'process': '<svg class="spi-ic" viewBox="0 0 16 16"><line x1="1" y1="11" x2="15" y2="11" stroke="#495057" stroke-width="2"/><circle cx="8" cy="5" r="4.5" fill="#52b788" stroke="#2d6a4f" stroke-width="1"/><line x1="8" y1="9.5" x2="8" y2="11" stroke="#2d6a4f" stroke-width="1.5"/><text x="8" y="7.5" font-size="5" font-family="Arial" font-weight="bold" fill="#fff" text-anchor="middle">P</text></svg>',
     'calc': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="1" width="12" height="14" rx="2" fill="#ced4da" stroke="#495057" stroke-width="1.2"/><rect x="4" y="3" width="8" height="3" fill="#343a40"/><line x1="5" y1="8" x2="7" y2="8" stroke="#007acc" stroke-width="1.5"/><line x1="9" y1="8" x2="11" y2="8" stroke="#007acc" stroke-width="1.5"/><line x1="5" y1="11" x2="7" y2="11" stroke="#333" stroke-width="1.5"/><line x1="9" y1="11" x2="11" y2="11" stroke="#2d6a4f" stroke-width="1.5"/></svg>',
-    'loop': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M8 2 A6 6 0 1 1 3 6" fill="none" stroke="#00b4d8" stroke-width="2.2" stroke-linecap="round"/><polygon points="1,3 4,7 6,3" fill="#00b4d8"/></svg>',
+    'loop': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M1 9 H8.5 C5 8 5 3 9.5 2 C13 1.5 15 4 14 7 C13.5 9 12 10 10.5 9.8" fill="none" stroke="#1d5f9e" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><polygon points="9.3,8.2 12.2,9.6 9.8,11.4" fill="#1d5f9e"/></svg>',
     'hookup': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M2 13 L2 5 L7 5 L7 8 L13 8 L13 13" fill="none" stroke="#e09f3e" stroke-width="2"/><circle cx="13" cy="13" r="2" fill="#d90429"/><circle cx="2" cy="13" r="2" fill="#333"/><line x1="7" y1="5" x2="11" y2="2" stroke="#999" stroke-width="1.5"/></svg>',
     'binder': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1" y="2" width="10" height="13" rx="1" fill="#1d3557" stroke="#0d1b2a" stroke-width="1"/><rect x="4" y="1" width="9" height="12" fill="#fff" stroke="#adb5bd" stroke-width="1"/><line x1="6" y1="4" x2="11" y2="4" stroke="#007acc"/><line x1="6" y1="7" x2="11" y2="7" stroke="#adb5bd"/><line x1="6" y1="9" x2="9" y2="9" stroke="#adb5bd"/></svg>',
     'calib': '<svg class="spi-ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="#f8f9fa" stroke="#343a40" stroke-width="1.3"/><line x1="8" y1="2" x2="8" y2="3.5" stroke="#333"/><line x1="14" y1="8" x2="12.5" y2="8" stroke="#333"/><line x1="2" y1="8" x2="3.5" y2="8" stroke="#333"/><line x1="8" y1="8" x2="11" y2="4.5" stroke="#d90429" stroke-width="1.5"/><circle cx="8" cy="8" r="1.5" fill="#333"/></svg>',
     'maint': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M3 13 L8 8 L10 10 L5 15 Z" fill="#6c757d"/><path d="M12 2 C10 2, 9 3, 9 4 L11 6 L8 9 L10 11 L13 8 L15 10 C16 9, 16 7, 15 5 C14 5, 13 6, 12 5 C11 4, 12 3, 12 2 Z" fill="#495057"/></svg>',
     'ddp': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" fill="#e9ecef" stroke="#343a40" stroke-width="1.2"/><line x1="1" y1="8" x2="4" y2="8" stroke="#d90429" stroke-width="1.2"/><line x1="12" y1="8" x2="15" y2="8" stroke="#d90429" stroke-width="1.2"/><line x1="1" y1="6" x2="1" y2="10" stroke="#d90429" stroke-width="1.2"/><line x1="15" y1="6" x2="15" y2="10" stroke="#d90429" stroke-width="1.2"/></svg>',
     'help': '<svg class="spi-ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#0077b6"/><text x="8" y="12" font-size="11" font-weight="bold" font-family="Arial" fill="#fff" text-anchor="middle">?</text></svg>',
+    'tfolder': '<svg class="spi-ic tfolder" viewBox="0 0 16 16"><path d="M1 3.5 L1 13 L15 13 L15 5 L7 5 L5.8 3.5 Z" fill="#FFD76B" stroke="#8a6d1f" stroke-width="1"/><path d="M1 6.5 L15 6.5 L15 13 L1 13 Z" fill="#FFE9A8" stroke="#8a6d1f" stroke-width="0.8"/></svg>',
+        'refroot': '<svg class="spi-ic" viewBox="0 0 16 16"><circle cx="6.6" cy="6.6" r="4.2" fill="#ffffff" stroke="#0b1020" stroke-width="1"/><path d="M9.6 9.6 L13.8 13.8" stroke="#8a6d1f" stroke-width="1.8" stroke-linecap="round"/></svg>',
+        'hooklib': '<svg class="spi-ic" viewBox="0 0 16 16">'
+                  '<rect x="2" y="3" width="12" height="3" rx="0.6" fill="#ffffff" stroke="#1f4e79" stroke-width="0.7"/>'
+                  '<rect x="2" y="6.5" width="12" height="3" rx="0.6" fill="#ffffff" stroke="#1f4e79" stroke-width="0.7"/>'
+                  '<rect x="2" y="10" width="12" height="3" rx="0.6" fill="#ffffff" stroke="#1f4e79" stroke-width="0.7"/>'
+                  '<path d="M8 1.4 v13.2" stroke="#1f4e79" stroke-width="0.8"/>'
+                  '<path d="M12.4 1.8 a2.1 2.1 0 1 1 -0.02 0" fill="none" stroke="#8a6d1f" stroke-width="0.9"/>'
+                  '</svg>',
+
+'tfolder_open': '<svg class="spi-ic tfolder" viewBox="0 0 16 16"><path d="M1 3.5 L7 3.5 L8.2 5 L15 5 L13.2 7 L3.5 7 L1.6 13 L1 13 Z" fill="#FFD76B" stroke="#8a6d1f" stroke-width="1"/><path d="M2.8 8.5 L15 8.5 L12.6 13 L0.9 13 Z" fill="#FFE9A8" stroke="#8a6d1f" stroke-width="0.8"/></svg>',
+    'doc': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M3 1.5 L10 1.5 L13 4.5 L13 14.5 L3 14.5 Z" fill="#ffffff" stroke="#495057" stroke-width="1"/><path d="M10 1.5 L10 4.5 L13 4.5" fill="#dee2e6" stroke="#495057" stroke-width="0.8"/><line x1="5" y1="7" x2="11" y2="7" stroke="#adb5bd"/><line x1="5" y1="9.5" x2="11" y2="9.5" stroke="#adb5bd"/><line x1="5" y1="12" x2="9" y2="12" stroke="#adb5bd"/></svg>',
+    'cable': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="4.5" y="4.4" width="5.2" height="7.2" rx="1" fill="#1d5f9e" stroke="#0d3b66" stroke-width="0.7"/><rect x="9.1" y="6" width="2.3" height="4" fill="#d9e2ec" stroke="#7b8794" stroke-width="0.6"/><rect x="11.2" y="5.3" width="3.5" height="5.4" rx="0.8" fill="#adb5bd" stroke="#495057" stroke-width="0.7"/><line x1="12.2" y1="6.5" x2="12.2" y2="9.5" stroke="#f8f9fa" stroke-width="0.8"/><line x1="13.5" y1="6.5" x2="13.5" y2="9.5" stroke="#f8f9fa" stroke-width="0.8"/></svg>',
+    'cable_type': '<svg class="spi-ic" viewBox="0 0 16 16" shape-rendering="crispEdges"><circle cx="8" cy="8" r="7.5" fill="#a6ebf9" stroke="#000" stroke-width="0.5"/><g stroke="#000" stroke-width="0.3" stroke-linecap="butt" stroke-linejoin="round"><path d="M3.8 3.5 L3.8 9" stroke="#17b938" stroke-width="0.8"/><path d="M5.2 3.5 L5.2 9" stroke="#fff" stroke-width="0.8"/><line x1="4.1" y1="5" x2="4.9" y2="5" stroke="#17b938" stroke-width="0.3"/><line x1="4.1" y1="7" x2="4.9" y2="7" stroke="#fff" stroke-width="0.3"/><circle cx="4.2" cy="6" r="0.35" fill="#b87333"/><circle cx="4.8" cy="6" r="0.35" fill="#b87333"/><circle cx="4.5" cy="8" r="0.35" fill="#c0c0c0"/></g><g stroke="#000" stroke-width="0.3" stroke-linecap="butt" stroke-linejoin="round"><path d="M6.5 3.5 L6.5 10 L7.5 10 L7.5 3.5 Z" fill="#2a2a2a"/><path d="M7.5 3.5 L8.5 3.5 L9.5 10 L8.5 10 Z" fill="#f23827"/><rect x="6.5" y="10" width="3" height="5" fill="#ccc" stroke="#999" stroke-width="0.3"/><line x1="6.5" y1="11" x2="9.5" y2="11"/><line x1="6.5" y1="12" x2="9.5" y2="12"/><line x1="6.5" y1="13" x2="9.5" y2="13"/><line x1="6.5" y1="14" x2="9.5" y2="14"/><circle cx="6.8" cy="6" r="0.25" fill="#b87333"/><circle cx="7.2" cy="6" r="0.25" fill="#b87333"/><circle cx="8.8" cy="8" r="0.25" fill="#b87333"/><circle cx="9.2" cy="8" r="0.25" fill="#b87333"/></g><g stroke="#000" stroke-width="0.3" stroke-linecap="butt" stroke-linejoin="round"><path d="M11 3.5 L11 9 L12 9 L12 3.5 Z" fill="#3b82f6"/><path d="M12 3.5 L13 3.5 L13 9 L12 9 Z" fill="#fac15"/><rect x="11" y="9" width="2" height="6" fill="#6b6b6b" stroke="#444" stroke-width="0.3"/><line x1="11.2" y1="10" x2="11.2" y2="14"/><line x1="11.8" y1="10" x2="11.8" y2="14"/><line x1="12.4" y1="10" x2="12.4" y2="14"/><circle cx="11.3" cy="6" r="0.25" fill="#c0c0c0"/><circle cx="11.7" cy="6" r="0.25" fill="#c0c0c0"/><circle cx="12.3" cy="6" r="0.25" fill="#c0c0c0"/><circle cx="12.7" cy="6" r="0.25" fill="#c0c0c0"/></g></svg>',
+    'equip': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3" y="4" width="10" height="8" rx="1.5" fill="#3aa655" stroke="#1e5c2e" stroke-width="1"/><line x1="3" y1="7" x2="13" y2="7" stroke="#1e5c2e" stroke-width="0.8"/><path d="M6 13 L8 15 L11 11" fill="none" stroke="#ffd76b" stroke-width="1.6"/><line x1="5" y1="2" x2="11" y2="2" stroke="#1e5c2e" stroke-width="1.2"/></svg>',
+    'linepipe': '<svg class="spi-ic" viewBox="0 0 16 16"><line x1="1" y1="8" x2="15" y2="8" stroke="#264653" stroke-width="2.4"/><line x1="1" y1="6.2" x2="15" y2="6.2" stroke="#9db4c0" stroke-width="0.7"/><rect x="6.6" y="5" width="2.8" height="6" fill="#e9c46a" stroke="#264653" stroke-width="0.7"/></svg>',
+    'hookupdoc': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M3 1.5 L10 1.5 L13 4.5 L13 14.5 L3 14.5 Z" fill="#dbeafe" stroke="#1e3a8a" stroke-width="1"/><path d="M10 1.5 L10 4.5 L13 4.5" fill="#bfdbfe" stroke="#1e3a8a" stroke-width="0.8"/><text x="10.4" y="12.6" font-size="9" font-weight="bold" font-family="Arial" fill="#dc2626">?</text></svg>',
+    'panelbox': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="1" fill="#343a40" stroke="#111" stroke-width="1"/><path d="M5 8 L7.2 10.2 L11 5.6" fill="none" stroke="#ffd76b" stroke-width="1.8"/><line x1="5" y1="5" x2="8" y2="5" stroke="#6c757d"/></svg>',
+    'ctrlbox': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="#f4d35e" stroke="#6b5a12" stroke-width="1"/><line x1="1.5" y1="6.2" x2="14.5" y2="6.2" stroke="#6b5a12" stroke-width="0.8"/><line x1="1.5" y1="9.8" x2="14.5" y2="9.8" stroke="#6b5a12" stroke-width="0.8"/><circle cx="12.6" cy="4.3" r="1.5" fill="#d90429" stroke="#7f1d1d" stroke-width="0.5"/></svg>',
+    'query': '<svg class="spi-ic" viewBox="0 0 16 16"><circle cx="7" cy="7" r="5" fill="#e9ecef" stroke="#264653" stroke-width="1.4"/><line x1="10.6" y1="10.6" x2="14.5" y2="14.5" stroke="#264653" stroke-width="1.8"/></svg>',
+    'macro': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="2" width="9" height="11" fill="#e9ecef" stroke="#495057" stroke-width="0.9"/><rect x="5" y="4" width="9" height="11" fill="#fff" stroke="#264653" stroke-width="1"/><line x1="7" y1="7" x2="12" y2="7" stroke="#007acc"/><line x1="7" y1="9.5" x2="12" y2="9.5" stroke="#adb5bd"/><circle cx="12" cy="12.6" r="2" fill="#e63946"/></svg>',
+    'typical': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M3 1.5 L10 1.5 L13 4.5 L13 14.5 L3 14.5 Z" fill="#fff3cd" stroke="#8a6d1f" stroke-width="1"/><path d="M10 1.5 L10 4.5 L13 4.5" fill="#ffe9a8" stroke="#8a6d1f" stroke-width="0.8"/><path d="M8 6.4 L8.9 8.2 L10.9 8.4 L9.4 9.6 L9.8 11.6 L8 10.5 L6.2 11.6 L6.6 9.6 L5.1 8.4 L7.1 8.2 Z" fill="#e63946"/></svg>',
+    'electrical': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M9 1 L4 9 L7.5 9 L6.5 15 L12 6.5 L8.5 6.5 Z" fill="#ffd60a" stroke="#8a6d1f" stroke-width="0.9"/></svg>',
+    'cs_tag': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2.5" y="2" width="11" height="12" fill="#ffffff" stroke="#495057" stroke-width="1"/><rect x="2.5" y="2" width="11" height="2.6" fill="#4a82c0" stroke="#495057" stroke-width="0.5"/><line x1="4.5" y1="7" x2="11.5" y2="7" stroke="#adb5bd" stroke-width="0.6"/><line x1="4.5" y1="9.4" x2="11.5" y2="9.4" stroke="#adb5bd" stroke-width="0.6"/><rect x="4" y="9.4" width="4.6" height="4" fill="#f0c020" stroke="#8a6a00" stroke-width="0.6"/><path d="M5 9.4 L5 8.2 A1.4 1.4 0 0 1 7.8 8.2 L7.8 9.4" fill="none" stroke="#8a6a00" stroke-width="0.9"/></svg>',
+    'doc_lock': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3.5" y="1.8" width="10" height="10.4" rx="1" fill="#ffffff" stroke="#1d6fb8" stroke-width="1"/><path d="M9.6 1.8 L13.5 1.8 L13.5 5.7 Z" fill="#1d6fb8"/><circle cx="8.5" cy="7" r="2.2" fill="none" stroke="#e63946" stroke-width="1.2"/><line x1="10.1" y1="5.4" x2="6.9" y2="8.6" stroke="#e63946" stroke-width="1.2"/><path d="M2.2 9.4 L2.2 7.9 A1.6 1.6 0 0 1 5.4 7.9 L5.4 9.4" fill="none" stroke="#868e96" stroke-width="1"/><rect x="1.3" y="9.4" width="5" height="4.4" rx="0.8" fill="#ffd43b" stroke="#8a6d1f" stroke-width="0.6"/></svg>',
+    'loop_arrow': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M1 9 H8.5 C5 8 5 3 9.5 2 C13 1.5 15 4 14 7 C13.5 9 12 10 10.5 9.8" fill="none" stroke="#1d5f9e" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><polygon points="9.3,8.2 12.2,9.6 9.8,11.4" fill="#1d5f9e"/></svg>',
+    'domroot': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M1 3h5l2 2h6v7H1Z" fill="#f4b41a" stroke="#a86a0a" stroke-width="0.8"/><rect x="2" y="6" width="11" height="5" fill="#ffe27a"/><circle cx="10" cy="10" r="3" fill="#e8f4f8" stroke="#4a5568" stroke-width="0.8"/><line x1="12" y1="12" x2="15" y2="15" stroke="#8d5b28" stroke-width="1.8" stroke-linecap="round"/></svg>',
+    'tfolder_f': '<svg class="spi-ic tfolder" viewBox="0 0 16 16"><path d="M1 3.5 L1 13 L15 13 L15 5 L7 5 L5.8 3.5 Z" fill="#FFD76B" stroke="#8a6d1f" stroke-width="1"/><path d="M1 6.5 L15 6.5 L15 13 L1 13 Z" fill="#FFE9A8" stroke="#8a6d1f" stroke-width="0.8"/><path class="ic-dark" d="M0.4 9.5 L5.2 9.5 L3.4 12.3 L3.4 15 L2.2 14.2 L2.2 12.3 Z" fill="#333" stroke="#111" stroke-width="0.4"/></svg>',
+    'doc_ok': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M4 1.5 L10.5 1.5 L13.5 4.5 L13.5 14.5 L4 14.5 Z" fill="#ffffff" stroke="#495057" stroke-width="1"/><path d="M10.5 1.5 L10.5 4.5 L13.5 4.5" fill="#dee2e6" stroke="#495057" stroke-width="0.8"/><line x1="5.5" y1="7" x2="12" y2="7" stroke="#adb5bd"/><line x1="5.5" y1="9.5" x2="12" y2="9.5" stroke="#adb5bd"/><line x1="5.5" y1="12" x2="10" y2="12" stroke="#adb5bd"/><path d="M0.4 8.5 L2.2 10.3 L4.6 6" fill="none" stroke="#1d6fb8" stroke-width="1.6"/></svg>',
+    'panel': '<svg class="spi-ic" viewBox="0 0 16 16"><rect class="ic-dark" x="2.5" y="2.5" width="11.5" height="11" rx="1" fill="#2b2f36" stroke="#111" stroke-width="0.8"/><rect x="3.2" y="3.3" width="10" height="1.2" fill="#ffffff" opacity="0.25"/><rect x="4" y="5.4" width="8.5" height="1.6" fill="#d90429"/><rect x="4" y="7.6" width="8.5" height="1.6" fill="#2a9d8f"/><rect x="4" y="9.8" width="8.5" height="1.6" fill="#1d6fb8"/><path d="M0.3 8.5 L1.8 10 L4 6.2" fill="none" stroke="#1d6fb8" stroke-width="1.4"/></svg>',
+
+    'tag': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M1.6 2.6 L9 2.6 L14 7.6 L8.6 12.8 L1.6 5.8 Z" fill="#ffe3e3" stroke="#e06666" stroke-width="1.1"/><circle cx="4.6" cy="5.2" r="1.4" fill="#ffffff" stroke="#e06666" stroke-width="0.7"/></svg>',
+    'cs_tag': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="3.5" width="13" height="11" rx="1" fill="#ffffff" stroke="#1d6fb8" stroke-width="1.1"/><path d="M9.2 3.5 L14.5 3.5 L14.5 8.8 Z" fill="#1d6fb8"/><rect x="3.6" y="6.2" width="7.4" height="4.4" fill="#ffffff" stroke="#8fa9c4" stroke-width="0.6"/><path d="M2 10.4 L7 10.4 L5.2 12.5 L5.2 14.9 L4 14.2 L4 12.5 Z" fill="#e6b422" stroke="#8a6d1f" stroke-width="0.5"/></svg>',
+    'cs_tag_slash': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M0.6 5.4 L3.6 3.2 L3.6 7.6 Z" fill="#2a9d8f"/><rect x="3.2" y="3.2" width="11" height="7.6" rx="1" fill="#1d6fb8" stroke="#0b3d6b" stroke-width="0.8"/><circle cx="8.7" cy="7" r="2.3" fill="none" stroke="#e63946" stroke-width="1.4"/><line x1="10.1" y1="5.6" x2="7.3" y2="8.4" stroke="#e63946" stroke-width="1.4"/></svg>',
+    'doc_cascade': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M6.5 9.6 L1.2 12.7 L6.5 15.8 Z" fill="#2a9d8f" stroke="#1e6f66" stroke-width="0.4"/><path d="M5 1.5 L12 1.5 L15 4.5 L15 13.5 L5 13.5 Z" fill="#ffffff" stroke="#c8a44a" stroke-width="1"/><path d="M12 1.5 L12 4.5 L15 4.5" fill="#f1f3f5" stroke="#c8a44a" stroke-width="0.6"/><line x1="6.6" y1="6.4" x2="13.4" y2="6.4" stroke="#adb5bd"/><line x1="6.6" y1="9" x2="13.4" y2="9" stroke="#adb5bd"/></svg>',
+    'spec_form': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M3.4 1.5 L10.4 1.5 L13.8 5 L13.8 12.6 L3.4 12.6 Z" fill="#ffffff" stroke="#495057" stroke-width="1"/><line x1="5" y1="5.2" x2="12.2" y2="5.2" stroke="#adb5bd"/><line x1="5" y1="7.4" x2="12.2" y2="7.4" stroke="#adb5bd"/><line x1="5" y1="9.6" x2="8.8" y2="9.6" stroke="#adb5bd"/><text x="0.9" y="13.6" font-size="9" font-weight="bold" font-family="Arial" fill="#1d6fb8">?</text><rect x="10" y="9.4" width="5.4" height="4.4" fill="#ffd76b" stroke="#8a6d1f" stroke-width="0.5"/></svg>',
+    'spec_root': '<svg class="spi-ic tfolder" viewBox="0 0 16 16"><path d="M1 3.5 L1 13 L15 13 L15 5 L7 5 L5.8 3.5 Z" fill="#FFD76B" stroke="#8a6d1f" stroke-width="1"/><path d="M6 6.6 L13 6.6 L13 14 L6 14 Z" fill="#ffffff" stroke="#495057" stroke-width="0.7"/><line x1="7.2" y1="8.8" x2="11.8" y2="8.8" stroke="#adb5bd"/><line x1="7.2" y1="11" x2="11.8" y2="11" stroke="#adb5bd"/></svg>',
+    'strip': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M4 12.4 L2.2 14.2 L4 14.2 Z" fill="#ffffff" stroke="#111" stroke-width="0.5"/><rect x="4" y="1.6" width="8" height="12.8" fill="#ffffff" stroke="#111" stroke-width="1"/><line x1="4" y1="5.9" x2="12" y2="5.9" stroke="#111" stroke-width="0.8"/><line x1="4" y1="10.1" x2="12" y2="10.1" stroke="#111" stroke-width="0.8"/></svg>',
+    'strip_h': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8" fill="#ffffff" stroke="#495057" stroke-width="1"/><rect x="1.5" y="4" width="13" height="2.6" fill="#ffd43b" stroke="#495057" stroke-width="0.6"/><line x1="3.2" y1="8.4" x2="12.8" y2="8.4" stroke="#868e96" stroke-width="0.7"/><line x1="3.2" y1="10.4" x2="12.8" y2="10.4" stroke="#868e96" stroke-width="0.7"/></svg>',
+    'apparatus': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="4" y="2" width="8" height="5" fill="#d0bfff" stroke="#5f3dc4" stroke-width="0.9"/><rect x="4" y="7.5" width="8" height="6.5" fill="#ffffff" stroke="#5f3dc4" stroke-width="0.9"/><line x1="5.5" y1="10.4" x2="10.5" y2="10.4" stroke="#868e96" stroke-width="0.7"/></svg>',
+    'apparatus_rack': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="4.2" width="12" height="1.8" fill="#ced4da" stroke="#495057" stroke-width="0.5"/><rect x="2" y="7" width="12" height="1.8" fill="#ced4da" stroke="#495057" stroke-width="0.5"/><rect x="2" y="9.8" width="12" height="1.8" fill="#ced4da" stroke="#495057" stroke-width="0.5"/></svg>',
+    'terminal': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2.4" y="4.8" width="11.2" height="6.4" fill="#ffffff" stroke="#111" stroke-width="0.6"/><line x1="2.4" y1="4.8" x2="13.6" y2="4.8" stroke="#111" stroke-width="1.6"/><line x1="2.4" y1="11.2" x2="13.6" y2="11.2" stroke="#111" stroke-width="1.6"/></svg>',
+    'channel': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="4" y="1.6" width="8" height="12.8" fill="#e9ecef" stroke="#111" stroke-width="1"/><rect x="4" y="1.6" width="2.2" height="12.8" fill="#69db7c" stroke="#111" stroke-width="0.5"/><line x1="6.2" y1="5.9" x2="12" y2="5.9" stroke="#111" stroke-width="0.8"/><line x1="6.2" y1="10.1" x2="12" y2="10.1" stroke="#111" stroke-width="0.8"/></svg>',
+    'wiring_equip': '<svg class="spi-ic" viewBox="0 0 16 16" shape-rendering="crispEdges"><path d="M2 6 L8 3 L14 6 L8 9 Z" fill="#999" stroke="#666" stroke-width="0.7"/><path d="M2 6 L8 9 L8 13 L2 10 Z" fill="#bbb" stroke="#666" stroke-width="0.7"/><path d="M14 6 L8 9 L8 13 L14 10 Z" fill="#777" stroke="#666" stroke-width="0.7"/><line x1="5" y1="4.5" x2="11" y2="7.5" stroke="#555" stroke-width="0.5"/><line x1="8" y1="3" x2="8" y2="9" stroke="#555" stroke-width="0.5"/><line x1="11" y1="4.5" x2="5" y2="7.5" stroke="#555" stroke-width="0.5"/><path d="M1 4 L2.5 4.5 L2.5 6" fill="none" stroke="#1d6fb8" stroke-width="1.2" stroke-linecap="round"/><path d="M13.5 3 L13.5 4.5 L15 5" fill="none" stroke="#d90429" stroke-width="1.2" stroke-linecap="round"/></svg>',
+    'jb': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="14" rx="1" fill="#7a7d84" stroke="#2b2d31" stroke-width="0.8"/><rect x="3" y="3" width="10" height="11" fill="#4b4e54"/><rect x="4" y="4" width="8" height="9" fill="#c8b828"/><line x1="8" y1="4" x2="8" y2="13" stroke="#242204" stroke-width="0.7"/><line x1="4" y1="6.5" x2="12" y2="6.5" stroke="#242204" stroke-width="0.7"/><line x1="4" y1="8.5" x2="12" y2="8.5" stroke="#242204" stroke-width="0.7"/><line x1="4" y1="10.5" x2="12" y2="10.5" stroke="#242204" stroke-width="0.7"/></svg>',
+    'mr': '<svg class="spi-ic" viewBox="0 0 16 16" shape-rendering="crispEdges"><rect x="0.5" y="0.5" width="15" height="15" fill="#cfe9f2"/><rect x="3.2" y="1.8" width="9.6" height="12.4" fill="#0b0b0b" stroke="#111" stroke-width="0.8"/><g fill="#d6d64a"><rect x="4" y="2.6" width="1.8" height="10.8"/><rect x="10.2" y="2.6" width="1.8" height="10.8"/></g><g stroke="#fff" stroke-width="1.1" stroke-linecap="round"><line x1="6.4" y1="4.2" x2="9.6" y2="7.8"/><line x1="9.6" y1="4.2" x2="6.4" y2="7.8"/><line x1="6.4" y1="7.8" x2="9.6" y2="11.4"/><line x1="9.6" y1="7.8" x2="6.4" y2="11.4"/></g><g stroke="#2233d6" stroke-width="1.3" stroke-linecap="round"><line x1="3.2" y1="4.5" x2="0.5" y2="7.5"/><line x1="12.8" y1="4.5" x2="15.5" y2="7.5"/></g></svg>',
+    'cabinet': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="14" rx="1" fill="#8d9299" stroke="#1f2124" stroke-width="0.8"/><rect x="3" y="3" width="8" height="11" fill="#cacdd3" stroke="#4c5158" stroke-width="0.6"/><rect x="12" y="2" width="2" height="13" fill="#3a3d42"/><line x1="10" y1="8" x2="10" y2="9" stroke="#1f2124" stroke-width="1.2"/></svg>',
+    'device_panel': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="7" y="4" width="7" height="7" fill="#e9ecef" stroke="#495057" stroke-width="0.7"/><line x1="9.3" y1="4" x2="9.3" y2="11" stroke="#868e96" stroke-width="0.5"/><line x1="11.6" y1="4" x2="11.6" y2="11" stroke="#868e96" stroke-width="0.5"/><circle cx="6.5" cy="7.5" r="4.6" fill="#66d9e8" stroke="#0c8599" stroke-width="1"/></svg>',
+    'panel_fit': '<svg class="spi-ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#00c2c7" stroke="#0b7285" stroke-width="1.1"/><circle cx="8" cy="8" r="2.4" fill="#ffffff" opacity="0.75"/></svg>',
+    'dcs': '<svg class="spi-ic" viewBox="0 0 16 16" shape-rendering="crispEdges"><rect x="0.5" y="0.5" width="15" height="15" fill="#777" stroke="#333" stroke-width="1"/><line x1="7.5" y1="0.5" x2="7.5" y2="15.5" stroke="#333" stroke-width="1"/><rect x="1" y="1" width="5.5" height="13" fill="#111" stroke="#444" stroke-width="0.5"/><circle cx="2.5" cy="2" r="1.2" fill="#f80"/><circle cx="2.5" cy="4" r="1.2" fill="#0f0"/><circle cx="2.5" cy="6" r="1.2" fill="#08f"/><circle cx="2.5" cy="8" r="1.2" fill="#f0f"/><circle cx="2.5" cy="10" r="1.2" fill="#ff0"/><rect x="4" y="2" width="2" height="9" fill="#222" stroke="#444" stroke-width="0.3"/><line x1="4.2" y1="3" x2="5.8" y2="3" stroke="#0f0" stroke-width="0.4"/><line x1="4.2" y1="4.5" x2="5.8" y2="4.5" stroke="#f80" stroke-width="0.4"/><line x1="4.2" y1="6" x2="5.8" y2="6" stroke="#08f" stroke-width="0.4"/><line x1="4.2" y1="7.5" x2="5.8" y2="7.5" stroke="#f0f" stroke-width="0.4"/><line x1="4.2" y1="9" x2="5.8" y2="9" stroke="#ff0" stroke-width="0.4"/><rect x="8.5" y="1" width="7" height="5" fill="#111" stroke="#444" stroke-width="0.5"/><rect x="9" y="1.5" width="6" height="4" fill="#000"/><line x1="9.5" y1="2.5" x2="14.5" y2="2.5" stroke="#0f0" stroke-width="0.3"/><line x1="9.5" y1="3.2" x2="14.5" y2="3.2" stroke="#f80" stroke-width="0.3"/><line x1="9.5" y1="3.9" x2="14.5" y2="3.9" stroke="#08f" stroke-width="0.3"/><line x1="9.5" y1="4.6" x2="14.5" y2="4.6" stroke="#f0f" stroke-width="0.3"/><rect x="12" y="6.5" width="3.5" height="2" fill="#222" stroke="#444" stroke-width="0.5"/><circle cx="12.5" cy="7.5" r="0.7" fill="#f00"/><circle cx="14.5" cy="7.5" r="0.7" fill="#0f0"/><rect x="11" y="9" width="4" height="2.5" fill="#222" stroke="#444" stroke-width="0.5"/><line x1="11.5" y1="9.5" x2="14" y2="9.5" stroke="#333" stroke-width="0.3"/><line x1="11.5" y1="10.2" x2="14" y2="10.2" stroke="#333" stroke-width="0.3"/><rect x="8.5" y="11.5" width="7" height="3.5" fill="#555"/><line x1="9" y1="12" x2="14.5" y2="12" stroke="#333" stroke-width="0.4"/><line x1="9" y1="12.7" x2="14.5" y2="12.7" stroke="#333" stroke-width="0.4"/><line x1="9" y1="13.4" x2="14.5" y2="13.4" stroke="#333" stroke-width="0.4"/></svg>',
+    'rack': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2.5" y="2" width="11" height="12" fill="#ffffff" stroke="#212529" stroke-width="1"/><rect x="4" y="2" width="2.4" height="12" fill="#212529"/><rect x="7.6" y="2" width="2.4" height="12" fill="#212529"/><rect x="11.2" y="2" width="2.3" height="12" fill="#2b8a3e"/></svg>',
+    'slot': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3" y="3.5" width="10" height="9" fill="#ffffff" stroke="#212529" stroke-width="1"/><rect x="4.4" y="3.5" width="1.8" height="9" fill="#212529"/><rect x="7.2" y="3.5" width="1.8" height="9" fill="#212529"/><rect x="10.6" y="3.5" width="1.7" height="6" fill="#2b8a3e"/></svg>',
+    'plc': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="4.5" width="13" height="10.5" rx="1" fill="#4b4f55" stroke="#1d1f22" stroke-width="0.8"/><rect x="3" y="6" width="2" height="8" fill="#8f3e3e"/><rect x="5.5" y="6" width="2" height="8" fill="#3d7e4f"/><rect x="8" y="6" width="2" height="8" fill="#8f3e3e"/><rect x="10.5" y="6" width="2.5" height="8" fill="#2e3136"/></svg>',
+    'cable_set': '<svg class="spi-ic" viewBox="0 0 16 16" shape-rendering="crispEdges"><rect x="2" y="3" width="4" height="10" fill="#adb5bd" stroke="#495057" stroke-width="0.8"/><line x1="7" y1="5" x2="14" y2="5" stroke="#c92a2a" stroke-width="1.2"/><line x1="7" y1="8" x2="14" y2="8" stroke="#2b8a3e" stroke-width="1.2"/><line x1="7" y1="11" x2="14" y2="11" stroke="#1c7ed6" stroke-width="1.2"/></svg>',
+    'wire': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="11.5" y="6.4" width="3" height="3.2" fill="#ffd43b" stroke="#856404" stroke-width="0.6"/><line x1="4.5" y1="8" x2="11.5" y2="8" stroke="#111" stroke-width="1.6"/></svg>',
+    'shield': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M2 6.4 L14 6.4 M2 9.6 L14 9.6" stroke="#868e96" stroke-width="1.4"/><path d="M3.4 5.2 L3.4 10.8 M6.6 5.2 L6.6 10.8 M9.8 5.2 L9.8 10.8 M13 5.2 L13 10.8" stroke="#adb5bd" stroke-width="0.7"/></svg>',
+    'location': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M8 1.6 L10 4.4 L8.9 4.4 L8.9 7.1 L11.6 7.1 L11.6 6 L14.4 8 L11.6 10 L11.6 8.9 L8.9 8.9 L8.9 11.6 L10 11.6 L8 14.4 L6 11.6 L7.1 11.6 L7.1 8.9 L4.4 8.9 L4.4 10 L1.6 8 L4.4 6 L4.4 7.1 L7.1 7.1 L7.1 4.4 L6 4.4 Z" fill="#ced4da" stroke="#495057" stroke-width="0.6"/></svg>',
+    'proc_equip': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M2.4 6.6 L5.6 6.6 L13.2 3.9 L13.2 12.1 L5.6 9.4 L2.4 9.4 Z" fill="#e9ecef" stroke="#495057" stroke-width="0.9" stroke-linejoin="round"/><rect x="1.2" y="7.2" width="1.4" height="1.6" fill="#ced4da" stroke="#495057" stroke-width="0.5"/></svg>',
+    'line': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="1.5" y="4.2" width="13" height="5.6" rx="2.8" fill="#ffffff" stroke="#212529" stroke-width="0.9"/><line x1="3.4" y1="7" x2="12.6" y2="7" stroke="#868e96" stroke-width="0.7" stroke-dasharray="1.3 1.1"/><circle cx="4.6" cy="11.9" r="1.2" fill="#1d6fb8"/><circle cx="8" cy="11.9" r="1.2" fill="#1d6fb8"/><circle cx="11.4" cy="11.9" r="1.2" fill="#1d6fb8"/></svg>',
+    'hookup_type': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M4 6 L4 9 A3.2 3.2 0 0 0 10.4 9 L10.4 4.6" fill="none" stroke="#e8890c" stroke-width="2" stroke-linecap="round"/><line x1="10.4" y1="4.6" x2="13.4" y2="2.4" stroke="#b5651d" stroke-width="1.6"/><text x="6.2" y="15" font-size="8" font-weight="bold" font-family="Arial" fill="#1d6fb8">?</text></svg>',
+    'hookup_typical': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M4 1.5 L11 1.5 L14 4.5 L14 14 L4 14 Z" fill="#f8f9fa" stroke="#495057" stroke-width="0.9"/><path d="M2 6 L2 8.4 A2.4 2.4 0 0 0 6.4 8.4 L6.4 5.4" fill="none" stroke="#e8890c" stroke-width="1.6"/><line x1="6.6" y1="7" x2="12.4" y2="7" stroke="#adb5bd"/><line x1="6.6" y1="9.4" x2="12.4" y2="9.4" stroke="#adb5bd"/></svg>',
+    'pid_doc': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2.5" y="2" width="11" height="12" fill="#ffffff" stroke="#495057" stroke-width="1"/><path d="M10 2 L13.5 5.5 L10 5.5 Z" fill="#e9ecef" stroke="#495057" stroke-width="0.6"/><line x1="4.5" y1="8" x2="11.5" y2="8" stroke="#868e96" stroke-width="0.5"/><line x1="4.5" y1="10.5" x2="11.5" y2="10.5" stroke="#868e96" stroke-width="0.5"/><line x1="7" y1="6" x2="7" y2="12" stroke="#868e96" stroke-width="0.5"/></svg>',
+    'controller': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2.5" y="2" width="4.5" height="12" rx="1.2" fill="#ffd43b" stroke="#111" stroke-width="1"/><rect x="9" y="2" width="4.5" height="12" rx="1.2" fill="#ffd43b" stroke="#111" stroke-width="1"/><circle cx="4.7" cy="5" r="1.2" fill="#2b8a3e"/><circle cx="11.2" cy="5" r="1.2" fill="#2b8a3e"/><path d="M2.5 5 L2.5 3 L0.5 3 L0.5 6 L1.5 6 L1.5 4 L3 4" fill="#d90429" stroke="#7f1d1d" stroke-width="0.5"/></svg>',
+    'cn_conn': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1" fill="#ced4da" stroke="#111" stroke-width="1"/><line x1="4" y1="6" x2="3" y2="8" stroke="#d90429" stroke-width="1.2"/><line x1="5" y1="6" x2="3" y2="9" stroke="#d90429" stroke-width="1.2"/><line x1="6" y1="6" x2="3" y2="10" stroke="#d90429" stroke-width="1.2"/><line x1="13" y1="6" x2="15" y2="8" stroke="#d90429" stroke-width="1.2"/><line x1="12" y1="6" x2="15" y2="9" stroke="#d90429" stroke-width="1.2"/><line x1="11" y1="6" x2="15" y2="10" stroke="#d90429" stroke-width="1.2"/></svg>',
+    'dcs_node': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2" fill="#fff" stroke="#007acc" stroke-width="1.5"/><text x="8" y="11" font-size="7" font-weight="bold" fill="#007acc" text-anchor="middle">DCS</text></svg>',
+    'io_unit': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="2" y="4" width="12" height="8" fill="#f5f5f5" stroke="#888" stroke-width="1"/><rect x="4" y="5" width="4" height="6" fill="#e0e0e0" stroke="#999"/><rect x="10" y="5" width="4" height="6" fill="#e0e0e0" stroke="#999"/></svg>',
+    'dcs_module': '<svg class="spi-ic" viewBox="0 0 16 16"><rect x="3" y="4" width="10" height="8" fill="#fff" stroke="#28a745" stroke-width="1.5"/><line x1="6" y1="5" x2="6" y2="11" stroke="#28a745"/><line x1="10" y1="5" x2="10" y2="11" stroke="#28a745"/><text x="8" y="10" font-size="6" fill="#28a745" text-anchor="middle">A/B</text></svg>',
+    'dcs_channel': '<svg class="spi-ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="#fff3cd" stroke="#856404" stroke-width="1.5"/><text x="8" y="11" font-size="8" font-weight="bold" fill="#856404" text-anchor="middle">CH</text></svg>',
+    'instrument': '<svg class="spi-ic" viewBox="0 0 16 16"><path d="M8 2 L12 6 L12 10 L8 14 L4 10 L4 6 Z" fill="#fff" stroke="#dc3545" stroke-width="1.5"/><circle cx="8" cy="8" r="2" fill="#dc3545"/></svg>',
 }
 
 CSS = """
 *{box-sizing:border-box}
+/* scrollbar tipis — tree pane & workspace */
+*{scrollbar-width:thin;scrollbar-color:#a8b2bf transparent}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#a8b2bf;border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:#7f8b99}
+body.dark-theme *{scrollbar-color:#48586b transparent}
+body.dark-theme ::-webkit-scrollbar-thumb{background:#48586b}
+body.dark-theme ::-webkit-scrollbar-thumb:hover{background:#5d7088}
 body{margin:0;font-family:Tahoma,'Segoe UI',sans-serif;font-size:11px;background:#808080;
      height:100vh;display:flex;flex-direction:column;overflow:hidden;color:#000}
 .menubar{background:#ECE9D8;border-bottom:1px solid #919B9C;display:flex;align-items:center;padding:1px 2px;position:relative;z-index:50}
 .menuitem{padding:2px 8px;cursor:pointer;border:1px solid transparent;position:relative}
 .menuitem:hover, .menuitem.active{background:#B6BDD2;border-color:#0A246A}
-.menuitem .dd{display:none;position:absolute;left:0;top:100%;min-width:190px;background:#FFF;border:1px solid #0A246A;
+.menuitem .dd{display:none;position:absolute;left:0;top:100%;min-width:190px;width:max-content;
+     max-width:min(92vw,430px);background:#FFF;border:1px solid #0A246A;
      box-shadow:2px 2px 4px rgba(0,0,0,.3);z-index:150}
 .menuitem.active .dd{display:block}
-.dd div{padding:3px 18px;cursor:pointer}
-.dd div:hover{background:#0A246A;color:#fff}
+.dd div{padding:3px 18px;cursor:pointer;white-space:nowrap}
+.dd div:hover{background:#DEEAF6;color:#000}
 .dd div.dis{color:#999;cursor:default}
 .dd div.dis:hover{background:#FFF;color:#999}
 .dd div.ddsep{padding:0;height:1px;margin:3px 0;background:#C0C0C0;cursor:default}
 .dd div.ddsep:hover{background:#C0C0C0}
-.dd div.ddhead{font-weight:bold;color:#0A246A;cursor:default;padding:3px 10px;
-   -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;pointer-events:none}
-.dd div.ddhead:hover{background:#FFF;color:#0A246A}
+.dd div.ddhead{font-weight:bold;color:#0A246A;cursor:pointer;padding:3px 10px;
+   -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.dd div.ddhead:hover{background:#DEEAF6;color:#0A246A}
 .menubar,.menubar .menuitem,.menubar .dd,.mob-drawer{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
-.dd div.ddsep,.mob-sec-head{pointer-events:none;-webkit-user-select:none;user-select:none}
+.dd div.ddsep{pointer-events:none;-webkit-user-select:none;user-select:none}
 .menubar .right{margin-left:auto;font-size:10px;color:#555;padding-right:6px}
 .toolbar{background:#F0EDE0;border-bottom:1px solid #7F9DB9;display:flex;align-items:center;
          gap:3px;padding:2px 4px;overflow-x:auto;white-space:nowrap}
@@ -4237,14 +6259,15 @@ body{margin:0;font-family:Tahoma,'Segoe UI',sans-serif;font-size:11px;background
 .tree ul{list-style:none;margin:0;padding-left:14px}
 .tree li{padding:1px 0;margin:0;list-style:none;display:block;}
 .tree-row{display:flex;align-items:center;white-space:nowrap;width:100%;box-sizing:border-box;border:1px solid transparent;border-radius:1px;cursor:pointer;}
-.tree-row:hover{background:#E8EEF7;border-color:#C5D5E8;}
+.tree-row:hover{background:#E8EEF7;border-color:#C5D5E8;overflow:visible;}
 .tree-row.sel, .node.sel{background:#96D5FC !important;color:#000000 !important;border-color:#62B8F6 !important;}
 .tree .toggle{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;font-size:10px;color:#444;flex-shrink:0;cursor:pointer;user-select:none;margin-right:2px;}
 .tree .toggle.spacer{cursor:default;visibility:hidden;}
 .node{display:inline-flex;align-items:center;gap:4px;padding:1px 3px;cursor:pointer;border:1px solid transparent;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit;text-decoration:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation;}
-.node:hover{background:transparent;}
+.node:hover{background:transparent;overflow:visible;}
 .node .ic{width:16px;display:inline-block;text-align:center;flex-shrink:0;}
-.tree-filter-btn{background:none;border:none;color:#666;cursor:pointer;padding:0 3px;font-size:10px;margin-left:auto;flex-shrink:0;line-height:1;}
+.tree-filter-btn{display:none;background:none;border:none;color:#666;cursor:pointer;padding:0 3px;font-size:10px;margin-left:auto;flex-shrink:0;line-height:1;}
+.tree-filter-btn.active-filter{display:inline-block;}
 .tree-filter-btn:hover{color:#0A246A;font-weight:bold;}
 .tree-filter-btn.active-filter{color:#0055cc !important;font-weight:bold;}
 .ic-filter-active{color:#0055cc;margin-right:2px;font-weight:bold;}
@@ -4340,24 +6363,31 @@ body.dark-theme .menuitem.active {
   border-color: #007acc !important;
   color: #ffffff !important;
 }
+/* Menu dropdown stays classic/light in both themes: common Windows behaviour. */
 body.dark-theme .menuitem .dd {
-  background: #252526 !important;
-  border: 1px solid #4a4a4f !important;
-  box-shadow: 2px 2px 8px rgba(0,0,0,.8) !important;
+  background: #FFF !important;
+  border: 1px solid #0A246A !important;
+  box-shadow: 2px 2px 4px rgba(0,0,0,.3) !important;
+  color: #000 !important;
 }
 body.dark-theme .dd div {
-  color: #f0f0f0 !important;
+  color: #000 !important;
+  white-space: nowrap;
 }
 body.dark-theme .dd div:hover {
-  background: #094771 !important;
-  color: #ffffff !important;
+  background: #DEEAF6 !important;
+  color: #000 !important;
+}
+body.dark-theme .dd div.ddhead:hover {
+  background: #DEEAF6 !important;
+  color: #0A246A !important;
 }
 body.dark-theme .dd div.dis {
-  color: #9e9e9e !important;
+  color: #999 !important;
 }
 body.dark-theme .dd div.dis:hover {
-  background: #252526 !important;
-  color: #9e9e9e !important;
+  background: #FFF !important;
+  color: #999 !important;
 }
 body.dark-theme .menubar .right {
   color: #d4d4d4 !important;
@@ -4471,18 +6501,25 @@ body.dark-theme table.g td {
   color: #f0f0f0 !important;
 }
 /* SVG Icon high-contrast adjustments for dark mode */
+body.dark-theme .tree .toggle{color:#9aa4b2;}
+body.dark-theme .spi-ic .ic-dark{fill:#9aa4b2 !important;}
+body.dark-theme .spi-ic [stroke="#111"]{stroke:#cfd6dd !important;}
 body.dark-theme .spi-ic {
-  filter: brightness(1.3) contrast(1.15) !important;
+  filter: brightness(.76) saturate(.92) contrast(.95) !important;
+}
+body.dark-theme .spi-ic.keep-light {
+  filter: none !important;
 }
 body.dark-theme .tbtn:disabled .spi-ic {
-  opacity: 0.75 !important;
-  filter: brightness(1.25) contrast(1.1) !important;
+  opacity: 0.7 !important;
+  filter: brightness(.7) contrast(.9) !important;
 }
 body.dark-theme .spi-ic [stroke="#333"],
 body.dark-theme .spi-ic [stroke="#343a40"],
 body.dark-theme .spi-ic [stroke="#495057"],
 body.dark-theme .spi-ic [stroke="#264653"],
 body.dark-theme .spi-ic [stroke="#212529"],
+body.dark-theme .spi-ic [stroke="#8a6d1f"],
 body.dark-theme .spi-ic [stroke="#000"] {
   stroke: #ececec !important;
 }
@@ -4493,6 +6530,8 @@ body.dark-theme .spi-ic [fill="#6c757d"],
 body.dark-theme .spi-ic [fill="#000"] {
   fill: #ececec !important;
 }
+/* hanya folder tree: garis ikon merah di dark mode */
+body.dark-theme .spi-ic.tfolder [stroke="#8a6d1f"]{stroke:#ff4d4f !important;}
 
 /* Mouse pointing divider resizers */
 .resizer {
@@ -4875,9 +6914,7 @@ body.dark-theme .theme-btn:hover {
   flex-shrink: 0;
 }
 .menuitem .dd div {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  display: block;
   padding: 3px 10px;
 }
 .mobile-only {
@@ -5055,6 +7092,9 @@ body.dark-theme .theme-btn:hover {
     text-overflow: ellipsis !important;
   }
   
+  .selrow{display:flex;gap:3px;align-items:stretch;min-width:0}
+  .selrow select{flex:1;min-width:0}
+  .ellbtn{flex:0 0 28px;min-width:28px;padding:1px 2px;font-weight:bold;font-size:11px;line-height:1.2}
   /* Mobile Dialogs */
   .dlgwrap {
     padding: 8px;
@@ -5069,12 +7109,46 @@ body.dark-theme .theme-btn:hover {
   .dlg [style*="grid-template-columns: 1fr 1fr"] {
     grid-template-columns: 1fr !important;
   }
+  .selrow select{min-height:30px;font-size:12px;}
+  .ellbtn{flex-basis:34px;min-width:34px;min-height:30px;font-size:13px;}
+  .dlg form > div[style*="justify-content:space-between"]{flex-wrap:wrap!important;justify-content:center!important;gap:5px!important}
+  .dlg form > div[style*="justify-content:space-between"] > div{flex-wrap:wrap!important;justify-content:center!important;gap:5px!important}
+  .dlg form > div[style*="justify-content:space-between"] .tbtn{flex:1 1 88px!important;min-width:88px!important;min-height:34px!important;padding:5px 8px!important}
   
   body.dark-theme .dock-left,
   body.dark-theme .dock-right {
     background: #1e1e1e !important;
   }
 }
+
+/* ===== Tooltip for term-sig (hover icon) ===== */
+.term-sig {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; height: 14px; font-size: 10px; color: #0055cc;
+  cursor: help; margin-left: 2px; flex-shrink: 0;
+  border-radius: 50%; background: #e8efff; border: 1px solid #b3d1ff;
+  line-height: 1; user-select: none;
+}
+.term-sig:hover { background: #0055cc; color: #fff; border-color: #003d99; }
+.term-sig[data-tip] { position: relative; }
+.term-sig[data-tip]:hover::after {
+  content: attr(data-tip); position: absolute; bottom: 120%; left: 50%;
+  transform: translateX(-50%); min-width: 180px; max-width: 320px;
+  padding: 6px 8px; background: #1a1a2e; color: #fff; font-size: 10px;
+  font-family: Tahoma, 'Segoe UI', sans-serif; border-radius: 4px;
+  white-space: normal; word-wrap: break-word; line-height: 1.35;
+  z-index: 1000; box-shadow: 0 4px 12px rgba(0,0,0,.35); text-align: left;
+}
+.term-sig[data-tip]:hover::before {
+  content: ""; position: absolute; bottom: 112%; left: 50%;
+  transform: translateX(-50%); border: 5px solid transparent;
+  border-top-color: #1a1a2e; z-index: 1000;
+}
+body.dark-theme .term-sig { background: #1e3a5f; color: #9cdcfe; border-color: #2e6ab8; }
+body.dark-theme .term-sig:hover { background: #007acc; color: #fff; border-color: #007acc; }
+body.dark-theme .term-sig[data-tip]:hover::after { background: #0d1b2a; color: #e8e8e8; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+body.dark-theme .term-sig[data-tip]:hover::before { border-top-color: #0d1b2a; }
+
 """
 
 LOGIN_HTML = """<!doctype html>
@@ -5103,7 +7177,7 @@ body{margin:0;background:#3A6EA5;font-family:Tahoma,sans-serif;font-size:11px;
 }
 .row{margin:6px 0;display:flex;align-items:center}
 .row span{width:75px;color:#000}
-input{flex:1;font-size:11px;padding:3px 5px;border:1px solid #7F9DB9;background:#fff}
+input,select{flex:1;font-size:11px;padding:3px 5px;border:1px solid #7F9DB9;background:#fff}
 .btns{display:flex;justify-content:flex-end;gap:6px;margin-top:14px}
 .btns button{font-family:inherit;font-size:11px;padding:2px 14px;background:#ECE9D8;
              border:1px solid #7F9DB9;cursor:pointer}
@@ -5131,13 +7205,14 @@ input{flex:1;font-size:11px;padding:3px 5px;border:1px solid #7F9DB9;background:
     <div class="login-left">
       <div class="login-left-brand">SmartAI<br>Instrumentation</div>
       <div class="login-left-logo">&#9881;</div>
-      <div style="font-size:9px;opacity:0.7">Version 1.00<br>Tangguh LNG Mirror</div>
+      <div style="font-size:9px;opacity:0.7">Version 1.00</div>
     </div>
     <div class="login-right">
       <form method="post" action="/login">
-        <div class="row"><span>User:</span><input name="username" autofocus autocomplete="username" value="VIEWER"></div>
-        <div class="row"><span>Password:</span><input type="password" name="password" autocomplete="current-password" value="123"></div>
-        <div class="row"><span>Database:</span><input value="{{ profile }}" disabled class="ro"></div>
+        <div class="row"><span>Server:</span><select name="server" onchange="location.href='/login?server='+this.value">{% for v,n in servers %}<option value="{{ v }}" {{ 'selected' if v==server }}>{{ n }}</option>{% endfor %}</select></div>
+        <div class="row"><span>Database:</span><select name="database" onchange="location.href='/login?server={{ server }}&database='+this.value">{% for d in databases %}<option value="{{ d }}" {{ 'selected' if d==database }}>{{ d }}</option>{% endfor %}</select></div>
+        <div class="row"><span>User:</span><input id="login-user" name="username" autofocus autocomplete="username" value="VIEWER" oninput="var p=document.getElementById('login-pass');if(this.value.trim().toUpperCase()==='VIEWER'){if(!p.value)p.value='123';}else if(p.value==='123')p.value='';"></div>
+        <div class="row"><span>Password:</span><input id="login-pass" type="password" name="password" autocomplete="current-password" value="123"></div>
         {% if err %}<div class="err">{{ err }}</div>{% endif %}
         <div class="btns">
           <button type="submit" class="primary">OK</button>
@@ -5260,26 +7335,93 @@ fillD();
 
 SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
+<link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
+<script defer src="/static/vendor/katex/katex.min.js"></script>
+<script defer src="/static/vendor/mermaid/mermaid.min.js"></script>
 <title>SmartAI Instrumentation - {{ domain }}</title>
+<script>{{ SPI_ICON_JS|safe }}</script>
+<script>var SPI_REPORTS = {{ SPI_REPORTS|safe }};</script>
+<script>var SPI_ACTIVE_UNIT = {{ SPI_ACTIVE_UNIT|safe }};</script>
+<script>var CURRENT_DOMAIN = "{{ domain }}";</script>
+<script>
+document.addEventListener('DOMContentLoaded',function(){
+  var keys=Object.keys(SPI_REPORTS||{});
+  ['file-report-items','file-overlay-items','mob-overlay-items'].forEach(function(id){
+    var host=document.getElementById(id); if(!host) return;
+    if(!keys.length){ host.innerHTML='<div class="dis">No report engine</div>'; return; }
+    keys.forEach(function(k){
+      var d=document.createElement('div');
+      if(id==='mob-overlay-items') d.className='mob-item';
+      d.textContent=SPI_REPORTS[k].label||k;
+      d.dataset.pick=k;
+      d.onclick=function(){ if(id==='file-report-items') fileReport(k); else openOverlayTab(k); };
+      host.appendChild(d);
+    });
+  });
+  ['adm-sys','adm-dom','adm-tpl','adm-msys','adm-mdom','adm-mtpl'].forEach(function(id){
+    var g=document.getElementById(id); if(!g) return;
+    g.addEventListener('click',function(e){
+      var it=e.target.closest('div[onclick], .mob-item');
+      if(!it||it===g) return;
+      pickMenu(it,g);
+    });
+  });
+  syncReportMarks(activeTabId);
+});
+function pickMenu(el, scope){
+  var host=scope||document;
+  host.querySelectorAll('.menu-sel').forEach(function(n){ n.classList.remove('menu-sel'); });
+  el.classList.add('menu-sel');
+}
+function syncReportMarks(tid){
+  [['file-report-items',/^tmpl_(.+)$/],['file-report-items',/^report_(.+?)_[0-9a-z]+$/],['file-overlay-items',/^overlay_(.+)$/],['mob-overlay-items',/^overlay_(.+)$/]].forEach(function(p){
+    var host=document.getElementById(p[0]); if(!host) return;
+    host.querySelectorAll('.menu-sel').forEach(function(n){ n.classList.remove('menu-sel'); });
+    var m=tid&&tid.match(p[1]); if(!m) return;
+    host.querySelectorAll('[data-pick]').forEach(function(d){ if(d.dataset.pick===m[1]) d.classList.add('menu-sel'); });
+  });
+}
+function openOverlayTab(k){
+  if(!window.SPI_REPORTS||!SPI_REPORTS[k]){toastMsg('Report tidak tersedia');return;}
+  if(typeof tgMobileMainMenu==='function') tgMobileMainMenu(false);
+  var url='/report/overlay/'+encodeURIComponent(k);
+  openWorkspaceTab('overlay_'+k,(SPI_REPORTS[k].label||k)+' — Template Overlay',url,'k_doc',true);
+}
+function fileReport(k){
+  if(!window.SPI_REPORTS||!SPI_REPORTS[k]){toastMsg('Report tidak tersedia');return;}
+  var id='tmpl_'+k;
+  var url='/report/'+encodeURIComponent(k)+'?f='+encodeURIComponent(JSON.stringify({filters:[],mode:'all'}))+'&raw=1&blank=1';
+  openWorkspaceTab(id,(SPI_REPORTS[k].label||k)+' — Template',url,SPI_REPORTS[k].icon||'k_doc',true);
+}
+</script>
+<script>var ADM_WRITE_META = {{ admin_write_meta|safe }};</script>
 <script src="/static/htmx.min.js"></script>
 <script>if(!window.htmx) document.write('<script src="https://unpkg.com/htmx.org@2.0.0"><\\/script>')</script>
 <style>{{ css|safe }}</style>
 <style>
+.menu-sel{background:#e8f1ff!important;box-shadow:inset 3px 0 #2b6cb0}
+.menu-sel::before{content:'✓ ';color:#1a7f37;font-weight:700}
+.dark-theme .menu-sel{background:#25384d!important;box-shadow:inset 3px 0 #63a4e8}
 #ctxMenu{position:fixed;display:none;z-index:1200;background:#fff;color:#1a2430;border:1px solid #c8d2de;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.28);min-width:230px;padding:4px 0;font-size:13px}
 .dark-theme #ctxMenu{background:#1b2530;color:#dbe4ee;border-color:#35465a}
-#ctxMenu button{display:block;width:100%;text-align:left;padding:7px 14px;background:none;border:0;cursor:pointer;white-space:nowrap}
-#ctxMenu button:hover{background:#eef3fa}
-.dark-theme #ctxMenu button:hover{background:#263342}
+#ctxMenu button{display:block;width:100%;text-align:left;padding:7px 14px;background:none;border:0;cursor:pointer;white-space:nowrap;color:#1a2430}
+#ctxMenu button:hover{background:#eef3fa;color:#0b1020}
+.dark-theme #ctxMenu button{color:#dbe4ee}
+.dark-theme #ctxMenu button:hover{background:#263342;color:#ffffff}
 #ctxMenu .sep{height:1px;margin:4px 0;background:#e0e6ee}
+.dark-theme #ctxMenu .sep{background:#35465a}
 #ctxMenu button.has-sub::after{content:'▸';float:right;color:#8a94a2}
+.dark-theme #ctxMenu button.has-sub::after{color:#9aa4b2}
 #ctxMenu .dis{display:block;padding:7px 14px;color:#9aa4b0;white-space:nowrap}
 .dark-theme #ctxMenu .dis{color:#5f6b78}
 #ctxActions{position:fixed;display:none;z-index:1210;background:#fff;color:#1a2430;border:1px solid #c8d2de;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.28);min-width:300px;max-height:82vh;overflow:auto;padding:4px 0;font-size:13px}
 .dark-theme #ctxActions{background:#1b2530;color:#dbe4ee;border-color:#35465a}
-#ctxActions button{display:block;width:100%;text-align:left;padding:6px 14px;background:none;border:0;cursor:pointer;white-space:nowrap}
-#ctxActions button:hover{background:#eef3fa}
-.dark-theme #ctxActions button:hover{background:#263342}
+#ctxActions button{display:block;width:100%;text-align:left;padding:6px 14px;background:none;border:0;cursor:pointer;white-space:nowrap;color:#1a2430}
+#ctxActions button:hover{background:#eef3fa;color:#0b1020}
+.dark-theme #ctxActions button{color:#dbe4ee}
+.dark-theme #ctxActions button:hover{background:#263342;color:#ffffff}
 #ctxActions .sep{height:1px;margin:4px 0;background:#e0e6ee}
+.dark-theme #ctxActions .sep{background:#35465a}
 #ctxActions .dis{display:block;padding:6px 14px;color:#9aa4b0;white-space:nowrap}
 .dark-theme #ctxActions .dis{color:#5f6b78}
 @media (pointer:coarse){ #ctxMenu button{padding:11px 14px;font-size:14px} #ctxActions button{padding:10px 14px;font-size:14px} }
@@ -5291,6 +7433,9 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
 #propsBox td,#propsBox th{border-bottom:1px solid #e4e9f0;padding:4px 8px;text-align:left;vertical-align:top;word-break:break-all}
 .dark-theme #propsBox td,.dark-theme #propsBox th{border-color:#35465a}
 #propsBox .muted{color:#7a8694}
+.mermaid{background:#fff;border:1px solid #d8e0ea;border-radius:4px;padding:8px;margin:6px 0;overflow-x:auto;text-align:center;}
+.dark-theme .mermaid{background:#1b2530;border-color:#35465a;}
+.katex-display{margin:6px 0;overflow-x:auto;overflow-y:hidden;}
 </style>
 <script>
   if (localStorage.getItem('smartai_theme') === 'dark') {
@@ -5301,36 +7446,64 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
     });
   }
 </script>
-</head><body>
+<script>
+window.addEventListener('DOMContentLoaded', function(){
+  if (window.mermaid) {
+    try { mermaid.initialize({startOnLoad:false, securityLevel:'strict', theme:'neutral', fontFamily:'Tahoma, sans-serif'}); } catch(e){}
+  }
+});
+function renderMermaidNodes(root){
+  if (!window.mermaid || !root) return;
+  var nodes = root.querySelectorAll('.mermaid:not([data-rendered])');
+  if (!nodes.length) return;
+  for (var i=0;i<nodes.length;i++) nodes[i].setAttribute('data-rendered','1');
+  try { mermaid.run({nodes: nodes}); } catch(e) {}
+}
+</script></head><body>
 
 <div class="menubar">
   <div class="menuitem">File<div class="dd">
     <div onclick="clearUnit()">{{ ic('open_lower') }}Open Lower Level...</div>
+    <div class="ddsep"></div>
+    <div class="ddhead">Report Type</div>
+    <div id="file-report-items"></div>
     <div onclick="msg('Print not configured')">Print</div>
     {% if sys_admin or proj_admin %}
     <div class="ddsep"></div>
-    <div class="ddhead">Administration — System</div>
-    <div onclick="openAdminModal('sys_users')">System Users (DBA/SA)</div>
+    <div class="ddhead" onclick="tgAdmFile()">&#9881;&#128100; Administration</div>
+    <div id="adm-file-sub" style="display:none">
+    <div class="ddhead" onclick="tgAdmGroup('adm-sys',this)">&#9656; System</div>
+    <div id="adm-sys" style="display:none">
+    <div onclick="openAdminModal('sys_users')">User...</div>
     <div onclick="openAdminModal('sys_projects')">Domains &amp; Projects</div>
     <div onclick="openAdminModal('sys_site')">Administration Site</div>
     <div onclick="openAdminModal('sys_workstations')">Workstations</div>
-    <div onclick="openAdminModal('sys_departments')">Departments</div>
+    <div onclick="openAdminModal('sys_departments')">Department...</div>
     <div onclick="openAdminModal('sys_clients')">Clients</div>
     <div onclick="openAdminModal('sys_contractors')">Contractors</div>
     <div onclick="openAdminModal('sys_license')">License</div>
     <div onclick="openAdminModal('sys_modules')">Module Licenses</div>
+    </div>
     <div class="ddsep"></div>
-    <div class="ddhead">Administration — Domain</div>
+    <div class="ddhead" onclick="tgAdmGroup('adm-dom',this)">&#9656; Domain</div>
+    <div id="adm-dom" style="display:none">
     <div onclick="openAdminModal('dom_definition')">Domain Definition...</div>
-    <div onclick="openAdminModal('dom_users')">Domain Users</div>
-    <div onclick="openAdminModal('dom_groups')">User Groups</div>
+    <div onclick="openAdminModal('dom_users')">Domain Administrator...</div>
+    <div onclick="openAdminModal('dom_groups')">Group...</div>
     <div onclick="openAdminModal('dom_access')">Access Rights...</div>
-    <div onclick="openAdminModal('dom_hierarchy')">Plant Hierarchy</div>
-    <div onclick="openAdminModal('dom_udt')">UDT Definitions</div>
-    <div onclick="openAdminModal('dom_udf')">UDF Fields</div>
+    <div onclick="openAdminModal('dom_hierarchy')">Plant Hierarchy...</div>
+    <div onclick="openAdminModal('dom_udt')">User-Defined Tables (UDT)...</div>
+    <div onclick="openAdminModal('dom_udf')">User-Defined Fields (UDF)...</div>
     <div onclick="openAdminModal('dom_audit')">Audit Trail</div>
     <div onclick="openAdminModal('staging_pending')">Staging Proposals</div>
     <div onclick="openAdminModal('staging_audit')">Staging &amp; Audit Log</div>
+    </div>
+    <div class="ddsep"></div>
+    <div class="ddhead" onclick="tgAdmGroup('adm-tpl',this)">&#9656; Template</div>
+    <div id="adm-tpl" style="display:none">
+    <div class="ddhead">&#128196; Report Template Overlay</div>
+    <div id="file-overlay-items"></div>
+    </div></div>
     {% endif %}
     <div class="ddsep"></div>
     <div onclick="location.href='/logout'">Log Out</div>
@@ -5414,27 +7587,38 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
     </div>
     {% if sys_admin or proj_admin %}
     <div class="mob-sec">
-      <div class="mob-sec-head">Administration — System</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_users')">System Users</div>
+      <div class="mob-sec-head" onclick="tgAdmFileM()">&#9881;&#128100; Administration</div>
+      <div id="adm-msub" style="display:none">
+      <div class="mob-sec-head" onclick="tgAdmGroup('adm-msys',this)">&#9656; System</div>
+      <div id="adm-msys" style="display:none">
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_users')">User...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_projects')">Domains &amp; Projects</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_site')">Administration Site</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_workstations')">Workstations</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_departments')">Departments</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_departments')">Department...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_clients')">Clients</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_contractors')">Contractors</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_license')">License</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('sys_modules')">Module Licenses</div>
-      <div class="mob-sec-head">Administration — Domain</div>
+      </div>
+      <div class="mob-sec-head" onclick="tgAdmGroup('adm-mdom',this)">&#9656; Domain</div>
+      <div id="adm-mdom" style="display:none">
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_definition')">Domain Definition...</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_users')">Domain Users</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_groups')">User Groups</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_users')">Domain Administrator...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_groups')">Group...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_access')">Access Rights...</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_hierarchy')">Plant Hierarchy</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udt')">UDT Definitions</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udf')">UDF Fields</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_hierarchy')">Plant Hierarchy...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udt')">User-Defined Tables (UDT)...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udf')">User-Defined Fields (UDF)...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_audit')">Audit Trail</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('staging_pending')">Staging Proposals</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('staging_audit')">Staging &amp; Audit Log</div>
+      </div>
+      <div class="mob-sec-head" onclick="tgAdmGroup('adm-mtpl',this)">&#9656; Template</div>
+      <div id="adm-mtpl" style="display:none">
+      <div class="mob-sec-head">&#128196; Report Template Overlay</div>
+      <div id="mob-overlay-items"></div>
+      </div></div>
     </div>
     {% endif %}
     <div class="mob-sec">
@@ -5460,7 +7644,7 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
     <div class="mob-sec">
       <div class="mob-sec-head">Tools & Window</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);tgMobileTree(true);">&#127795; Domain Explorer</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);openRefExplorer(true);">&#128193; Reference Explorer</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openRefExplorer(true);">{{ ic('tfolder') }} Reference Explorer</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);toggleTheme();">&#9681; Toggle Dark / Light Theme</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);closeWorkspace();">&#10005; Clear Workspace</div>
     </div>
@@ -5489,7 +7673,7 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
     </div>
     <div class="pane-foot">
       <span id="domain-list-count">List Count:813</span>
-      <span class="pane-tab-label">&#128193; Domain Explorer</span>
+      <span class="pane-tab-label">{{ ic('tfolder') }} Domain Explorer</span>
     </div>
   </div>
 
@@ -5515,7 +7699,7 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
       </div>
       <div class="pane-foot">
         <span id="ref-list-count">List Count:74</span>
-        <span class="pane-tab-label">&#128193; Reference Explorer</span>
+        <span class="pane-tab-label">{{ ic('tfolder') }} Reference Explorer</span>
       </div>
     </div>
 
@@ -5567,6 +7751,12 @@ SHELL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
 
       <!-- Attachment preview bar (dynamic) -->
       <div id="chat-attachment-bar" style="display:none;padding:4px 6px;background:#F0F4F8;border-top:1px solid #B0C4DE;flex-wrap:wrap;gap:4px;max-height:80px;overflow-y:auto;"></div>
+
+      <!-- Reply-to target chip (dynamic) -->
+      <div id="chat-reply-chip" style="display:none;padding:4px 7px;background:#FFF4CE;border-top:1px solid #E8C766;color:#5C4B00;font-size:10px;align-items:center;gap:6px;">
+        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">↩️ Membalas <b id="chat-reply-label"></b>: <span id="chat-reply-text"></span></span>
+        <button type="button" onclick="clearChatReply()" title="Batalkan balasan khusus" style="background:none;border:none;color:#8A6D00;cursor:pointer;font-size:14px;line-height:1;padding:0 2px;">&times;</button>
+      </div>
 
       <!-- Chat input area -->
       <div id="chat-drop-zone" class="chat-input-bar" style="position:relative;padding:6px;border-top:1px solid #ACA899;background:#ECE9D8;display:flex;flex-direction:column;gap:4px;" ondragover="event.preventDefault();this.style.background='#E0EEFF';" ondragleave="this.style.background='';" ondrop="handleChatDrop(event)">
@@ -5658,7 +7848,34 @@ function toggleFolderNode(el, kind, scope){
     if (tg) { tg.innerHTML = '&#9662;'; tg.classList.add('open'); }
     if (!sub.getAttribute('data-loaded')) {
       sub.innerHTML = '<li style="padding:1px 18px;color:#888;font-style:italic;">Loading...</li>';
-      fetch('/api/tree/children?kind=' + encodeURIComponent(kind) + '&scope=' + encodeURIComponent(scope))
+      fetch('/api/tree/children?kind=' + encodeURIComponent(kind) + '&scope=' + encodeURIComponent(scope) + '&domain=' + encodeURIComponent(CURRENT_DOMAIN))
+        .then(function(r){ return r.text(); })
+        .then(function(html){
+          sub.innerHTML = html;
+          sub.setAttribute('data-loaded', 'true');
+        })
+        .catch(function(err){
+          sub.innerHTML = '<li style="padding:1px 18px;color:#c00;">Error: ' + err + '</li>';
+        });
+    }
+  }
+}
+function toggleRefFolder(el, key){
+  var li = el.closest('li');
+  if (!li) return;
+  var sub = li.querySelector(':scope > ul');
+  if (!sub) return;
+  var tg = el.classList.contains('toggle') ? el : li.querySelector(':scope > .tree-row .toggle');
+  var isOpen = (sub.style.display !== 'none');
+  if (isOpen) {
+    sub.style.display = 'none';
+    if (tg) { tg.innerHTML = '&#9656;'; tg.classList.remove('open'); }
+  } else {
+    sub.style.display = 'block';
+    if (tg) { tg.innerHTML = '&#9662;'; tg.classList.add('open'); }
+    if (!sub.getAttribute('data-loaded')) {
+      sub.innerHTML = '<li style="padding:1px 18px;color:#888;font-style:italic;">Loading...</li>';
+      fetch('/api/reference/children?folder=' + encodeURIComponent(key))
         .then(function(r){ return r.text(); })
         .then(function(html){
           sub.innerHTML = html;
@@ -5685,7 +7902,7 @@ function toggleItemNode(el, kind, scope, id){
     if (tg) { tg.innerHTML = '&#9662;'; tg.classList.add('open'); }
     if (!sub.getAttribute('data-loaded')) {
       sub.innerHTML = '<li style="padding:1px 18px;color:#888;font-style:italic;">Loading...</li>';
-      fetch('/api/tree/children?kind=' + encodeURIComponent(kind) + '&scope=' + encodeURIComponent(scope) + '&item=' + encodeURIComponent(id))
+      fetch('/api/tree/children?kind=' + encodeURIComponent(kind) + '&scope=' + encodeURIComponent(scope) + '&item=' + encodeURIComponent(id) + '&domain=' + encodeURIComponent(CURRENT_DOMAIN))
         .then(function(r){ return r.text(); })
         .then(function(html){
           sub.innerHTML = html;
@@ -5697,19 +7914,26 @@ function toggleItemNode(el, kind, scope, id){
     }
   }
 }
+function reportSyncTheme(f){
+  try{
+    var d=f && f.contentDocument;
+    if(!d || !d.documentElement) return;
+    d.documentElement.setAttribute('data-theme',
+      document.body.classList.contains('dark-theme') ? 'dark' : 'light');
+  }catch(e){}
+}
 function toggleTheme(){
   var isDark = document.body.classList.toggle('dark-theme');
   if (isDark) document.documentElement.classList.add('dark-theme');
   else document.documentElement.classList.remove('dark-theme');
   localStorage.setItem('smartai_theme', isDark ? 'dark' : 'light');
+  document.querySelectorAll('.report-host iframe').forEach(reportSyncTheme);
   updateThemeBtn();
 }
 function updateThemeBtn(){
+  var isDark = document.body.classList.contains('dark-theme');
   var btn = document.getElementById('theme-btn');
-  if (btn) {
-    var isDark = document.body.classList.contains('dark-theme');
-    btn.innerHTML = isDark ? '&#9728; Light' : '&#9790; Dark';
-  }
+  if (btn) btn.innerHTML = isDark ? '&#9728; Light' : '&#9790; Dark';
 }
 function selectChildNode(el, count){
   document.querySelectorAll('#leftdock .node.sel').forEach(function(n){ n.classList.remove('sel'); });
@@ -6054,6 +8278,7 @@ function loadChatKeys(){
 
 var chatHistory = [];
 var chatMsgIdCounter = 1;
+var chatReplyTo = null;
 var currentChatAttachments = [];
 var mediaRecorder = null;
 var audioChunks = [];
@@ -6136,6 +8361,7 @@ function appendChatMessage(role, content, attachments, customId, stagingProp){
     '<div class="chat-bubble-body" style="flex:1;">' +
       '<b class="chat-author">' + author + ':</b> ' + formattedContent +
     '</div>' +
+    (role === 'system' ? '' : '<button type="button" class="chat-reply-btn" onclick="replyToChat(this)" title="Balas pesan ini secara khusus" style="background:none;border:none;color:#0A246A;cursor:pointer;font-size:13px;padding:0 3px;line-height:1;opacity:0.55;" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.55;">↩</button>') +
     '<button type="button" class="chat-del-btn" onclick="deleteSingleChat(' + msgId + ')" title="Hapus pesan ini" style="background:none;border:none;color:#888;cursor:pointer;font-size:12px;padding:0 3px;line-height:1;opacity:0.6;" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.6">&times;</button>' +
   '</div>';
 
@@ -6167,8 +8393,44 @@ function appendChatMessage(role, content, attachments, customId, stagingProp){
 
   msgDiv.innerHTML = mainRow + attHtml + cardHtml;
   c.appendChild(msgDiv);
+  renderMermaidNodes(msgDiv);
   c.scrollTop = c.scrollHeight;
   return msgId;
+}
+
+function replyToChat(btn){
+  var node = btn && btn.closest ? btn.closest('.chat-msg') : null;
+  if (!node) return;
+  var id = node.getAttribute('data-id');
+  var m = null;
+  for (var i = 0; i < chatHistory.length; i++) {
+    if (String(chatHistory[i].id) === String(id)) { m = chatHistory[i]; break; }
+  }
+  if (!m || m.role === 'system') return;
+  chatReplyTo = {
+    id: m.id,
+    role: m.role === 'user' ? 'user' : 'assistant',
+    content: String(m.content || '(Lampiran file)')
+  };
+  renderChatReplyChip();
+  var inp = document.getElementById('chat-input');
+  if (inp) inp.focus();
+}
+
+function clearChatReply(){
+  chatReplyTo = null;
+  renderChatReplyChip();
+}
+
+function renderChatReplyChip(){
+  var chip = document.getElementById('chat-reply-chip');
+  if (!chip) return;
+  if (!chatReplyTo) { chip.style.display = 'none'; return; }
+  var label = document.getElementById('chat-reply-label');
+  var txt = document.getElementById('chat-reply-text');
+  if (label) label.textContent = chatReplyTo.role === 'user' ? 'User' : 'SmartAI';
+  if (txt) txt.textContent = String(chatReplyTo.content || '').slice(0, 160);
+  chip.style.display = 'flex';
 }
 
 function confirmStaging(changeId) {
@@ -6215,6 +8477,7 @@ function deleteSingleChat(id){
   var el = document.getElementById('chat-msg-' + id);
   if (el) el.remove();
   chatHistory = chatHistory.filter(function(m){ return m.id !== id; });
+  if (chatReplyTo && String(chatReplyTo.id) === String(id)) clearChatReply();
 }
 
 function handleChatFilesSelected(files){
@@ -6344,56 +8607,105 @@ function escapeHtml(text){
   return (text || '').replace(/[&<>"']/g, function(m){ return map[m]; });
 }
 
+function linkifyMarkdown(s){
+  return (s || '').replace(/\\[([^\\]]+)\\]\\(([^)\\s]+)\\)/g, function(all, label, url){
+    var u = String(url).trim();
+    // Hanya link export nyata. Tolak sandbox:/javascript:/domain karangan.
+    if (!/^\\/exports\\/[A-Za-z0-9._-]+$/i.test(u)) return all;
+    return '<a href="' + u.replace(/"/g, '&quot;') + '" target="_blank" rel="noopener" style="color:#0A246A;text-decoration:underline;">' + label + '</a>';
+  });
+}
+
 function formatMarkdown(text){
   if (!text) return '';
-  var s = escapeHtml(text);
-  var nl = String.fromCharCode(10);
-  var bt = String.fromCharCode(96);
-  var parts = s.split(bt + bt + bt);
-  if (parts.length > 1) {
-    var out = [];
-    for (var i = 0; i < parts.length; i++) {
-      if (i % 2 === 1) {
-        var firstNl = parts[i].indexOf(nl);
-        var code = firstNl > -1 ? parts[i].slice(firstNl + 1) : parts[i];
-        out.push('<pre style="background:#252526;color:#d4d4d4;padding:6px;border-radius:3px;overflow-x:auto;font-family:Consolas,monospace;font-size:10px;margin:4px 0;"><code>' + code + '</code></pre>');
-      } else {
-        var inline = parts[i].split(bt);
-        var inOut = [];
-        for (var j = 0; j < inline.length; j++) {
-          if (j % 2 === 1) {
-            inOut.push('<code class="chat-code">' + inline[j] + '</code>');
-          } else {
-            var bParts = inline[j].split('**');
-            var bOut = [];
-            for (var k = 0; k < bParts.length; k++) {
-              if (k % 2 === 1) bOut.push('<b>' + bParts[k] + '</b>');
-              else bOut.push(bParts[k].split(nl).join('<br>'));
-            }
-            inOut.push(bOut.join(''));
-          }
+  var rich = [];
+  var NL = String.fromCharCode(10);
+  function token(html){ rich.push(html); return '@@RICH' + (rich.length - 1) + '@@'; }
+  function esc(s){ return escapeHtml(s); }
+  function boldHtml(x){
+    var out = '', i = 0;
+    while (true) {
+      var a = x.indexOf('**', i);
+      if (a < 0) { out += x.slice(i); break; }
+      var b = x.indexOf('**', a + 2);
+      if (b < 0) { out += x.slice(i); break; }
+      out += x.slice(i, a) + '<strong>' + x.slice(a + 2, b) + '</strong>';
+      i = b + 2;
+    }
+    return out;
+  }
+  function mathHtml(raw, display){
+    var src = String(raw || '').trim();
+    try {
+      if (window.katex) return window.katex.renderToString(src, {displayMode: display, throwOnError: false, trust: false, strict: 'ignore'});
+    } catch(e){}
+    return '<pre style="background:#f5f5f5;border:1px solid #ddd;padding:6px;overflow-x:auto;">' + esc(src) + '</pre>';
+  }
+  function extractMath(s){
+    var out = '', i = 0;
+    while (i < s.length) {
+      var d = s.indexOf('$$', i);
+      var one = s.indexOf('$', i);
+      if (d > -1 && d === one) {
+        var end = s.indexOf('$$', d + 2);
+        if (end > -1) { out += token(mathHtml(s.slice(d + 2, end), true)); i = end + 2; continue; }
+      }
+      if (one > -1) {
+        var end1 = s.indexOf('$', one + 1);
+        if (end1 > -1) {
+          var inner = s.slice(one + 1, end1);
+          if (inner.trim() && inner.indexOf(NL) < 0) { out += token(mathHtml(inner, false)); i = end1 + 1; continue; }
         }
-        out.push(inOut.join(''));
+      }
+      out += s.charAt(i); i++;
+    }
+    return out;
+  }
+  function extractMermaid(s){
+    var marker = '```mermaid';
+    var out = '', i = 0;
+    while (true) {
+      var a = s.indexOf(marker, i);
+      if (a < 0) { out += s.slice(i); break; }
+      var end = s.indexOf('```', a + marker.length);
+      if (end < 0) { out += s.slice(i); break; }
+      var code = s.slice(a + marker.length, end).trim();
+      out += s.slice(i, a) + token('<div class="mermaid" data-mermaid-src="' + esc(code) + '">' + esc(code) + '</div>');
+      i = end + 3;
+    }
+    return out;
+  }
+
+  var seg = extractMermaid(String(text)).split('```');
+  for (var k = 0; k < seg.length; k++) if (k % 2 === 0) seg[k] = extractMath(seg[k]);
+  var s = esc(seg.join('```'));
+  var parts = s.split('```');
+  var result;
+  if (parts.length > 1) {
+    for (var j = 1; j < parts.length; j += 2) {
+      var firstNl = parts[j].indexOf(NL);
+      var lang = firstNl > -1 ? parts[j].slice(0, firstNl) : '';
+      var body = firstNl > -1 ? parts[j].slice(firstNl + 1) : parts[j];
+      parts[j] = '<pre><span class="code-lang">' + lang + '</span>' + NL + body + '</pre>';
+    }
+    result = parts.join('');
+  } else {
+    var lines = s.split(NL), outLines = [];
+    for (var li = 0; li < lines.length; li++) {
+      var line = lines[li], t = line.trim();
+      if (t.indexOf('- ') === 0 || t.indexOf('* ') === 0) {
+        outLines.push('<div style="margin-left:14px;">• ' + boldHtml(linkifyMarkdown(t.slice(2))) + '</div>');
+      } else if (t.indexOf('> ') === 0) {
+        outLines.push('<blockquote>' + boldHtml(linkifyMarkdown(t.slice(2))) + '</blockquote>');
+      } else if (t === '---') {
+        outLines.push('<hr>');
+      } else {
+        outLines.push(boldHtml(linkifyMarkdown(line)));
       }
     }
-    return out.join('');
+    result = outLines.join(NL);
   }
-  var inline = s.split(bt);
-  var inOut = [];
-  for (var j = 0; j < inline.length; j++) {
-    if (j % 2 === 1) {
-      inOut.push('<code class="chat-code">' + inline[j] + '</code>');
-    } else {
-      var bParts = inline[j].split('**');
-      var bOut = [];
-      for (var k = 0; k < bParts.length; k++) {
-        if (k % 2 === 1) bOut.push('<b>' + bParts[k] + '</b>');
-        else bOut.push(bParts[k].split(nl).join('<br>'));
-      }
-      inOut.push(bOut.join(''));
-    }
-  }
-  return inOut.join('');
+  return result.replace(/@@RICH([0-9]+)@@/g, function(all, idx){ return rich[parseInt(idx, 10)] || ''; });
 }
 
 function sendChatMessage(){
@@ -6409,6 +8721,7 @@ function sendChatMessage(){
     var cmd = text.trim().toLowerCase().split(/\\s+/)[0];
     if (cmd === '/clean' || cmd === '/clear' || cmd === '/new') {
       chatHistory = [];
+      clearChatReply();
       document.getElementById('chat-messages').innerHTML = '';
       appendChatMessage('system', 'Konteks percakapan telah dibersihkan. Siap menerima instruksi baru.');
       inp.value = '';
@@ -6424,6 +8737,7 @@ function sendChatMessage(){
         '- `/staging` : Membuka lembar kerja Staging Proposals untuk review & commit usulan perubahan data.\\n' +
         '- `/theme` : Mengganti tema tampilan secara cepat antara Dark Mode dan Light Mode.\\n' +
         '- `/export` : Panduan format ekspor data rekayasa ke format spreadsheet Excel (`.xlsx`), CSV (`.csv`), atau Word (`.docx`).\\n\\n' +
+        '- `/report` : Membuka laporan HTML di tab workspace (contoh: `report instrument index unit 2500`, `instrument index UCC ORF`, `datasheet tag 023-PIT-32108`).\\n\\n' +
         '**Kapabilitas Rekayasa I&C Tangguh LNG:**\\n' +
         '- **Kueri SSOT Langsung**: Ketik tag, loop, panel, atau kabel (contoh: `cari tag 023-PIT-32108`, `cek spare terminal di JB 070-CAJB-38310`, `rincian loop 023-FIC-1001`).\\n' +
         '- **Perubahan Data (CRUD Terkontrol)**: Ketik instruksi perubahan (contoh: `update location 070-CAJB-38310 menjadi FIELD`). Sistem otomatis memvalidasi kaidah rekayasa dan menempatkan ke Staging sandbox untuk dikonfirmasi.\\n' +
@@ -6465,11 +8779,13 @@ function sendChatMessage(){
   var key = localStorage.getItem('smartai_key_9router') || '';
   var baseUrl = localStorage.getItem('smartai_url_9router') || 'http://localhost:20128/v1';
 
+  var sentReply = chatReplyTo;
   var msgId = chatMsgIdCounter++;
   appendChatMessage('user', text || '(Lampiran file)', attsToSend, msgId);
   chatHistory.push({ id: msgId, role: 'user', content: text, attachments: attsToSend });
 
   inp.value = '';
+  clearChatReply();
   currentChatAttachments = [];
   renderChatAttachmentBar();
   inp.disabled = true;
@@ -6494,6 +8810,7 @@ function sendChatMessage(){
       base_url: baseUrl,
       message: text,
       attachments: attsToSend,
+      reply_to: sentReply,
       history: histPayload.slice(0, -1)
     })
   })
@@ -6519,12 +8836,31 @@ function sendChatMessage(){
     sendBtn.disabled = false;
     if (statusSpan) statusSpan.textContent = 'Ready';
     if (data.error) {
+      // Auto-pop failed turn from history so user can retry without stale context
+      if (chatHistory.length) chatHistory.pop();
+      if (sentReply && !chatReplyTo) { chatReplyTo = sentReply; renderChatReplyChip(); }
       appendChatMessage('system', 'Error: ' + data.error);
     } else {
       var reply = data.reply || 'No response';
       var asstId = chatMsgIdCounter++;
       appendChatMessage('assistant', reply, null, asstId, data.staging_proposal);
       chatHistory.push({ id: asstId, role: 'assistant', content: reply });
+      var seenUrls = {};
+      var links = [];
+      (data.files || []).forEach(function(f){
+        var u = String(f.url || '');
+        if (!/^\\/exports\\/[A-Za-z0-9._-]+$/i.test(u) || seenUrls[u]) return;
+        seenUrls[u] = 1;
+        links.push('<a href="' + u.replace(/\"/g, '&quot;') + '" download style="display:inline-block;margin:4px 6px 0 0;padding:4px 9px;background:#107C41;color:#fff;text-decoration:none;border-radius:2px;font-weight:bold;">📥 ' + escapeHtml(f.filename || u.split('/').pop()) + '</a>');
+      });
+      if (links.length) {
+        appendChatMessage('system', '<span style="font-weight:bold;">Akses unduh:</span>' + links.join(''));
+      }
+      var rpts = data.reports || (data.report ? [data.report] : []);
+      (rpts || []).forEach(function(card){
+        if (!card || !card.kind) return;
+        openReportTab(card.kind, card.scope, card.title || card.label, card.rev);
+      });
     }
     inp.focus();
   })
@@ -6532,6 +8868,9 @@ function sendChatMessage(){
     inp.disabled = false;
     sendBtn.disabled = false;
     if (statusSpan) statusSpan.textContent = 'Ready';
+    // Auto-pop failed turn from history on network/server error
+    if (chatHistory.length) chatHistory.pop();
+    if (sentReply && !chatReplyTo) { chatReplyTo = sentReply; renderChatReplyChip(); }
     appendChatMessage('system', 'Network / Server Error: ' + err.message);
     inp.focus();
   });
@@ -6546,7 +8885,8 @@ function initMenuBar(){
   items.forEach(function(item){
     item.addEventListener('click', function(e){
       if (e.target.closest('.dd')) {
-        closeAllMenus();
+        if (!e.target.closest('.ddhead')) closeAllMenus();
+        e.stopPropagation();
         return;
       }
       var wasActive = item.classList.contains('active');
@@ -6652,7 +8992,42 @@ function openPropsItem(props, id){
   else if (props === 'line') openLine(id);
   else if (props === 'equipment') openEquipment(id);
 }
-function closeDlg(){ document.getElementById('dlgslot').innerHTML = ''; }
+var LIST_KIND={CMPNT_TYPE_ID:'instr_type',CMPNT_LOC_ID:'location',CMPNT_SYS_IO_TYPE_ID:'io_type',CMPNT_CERTIF_ID:'certification',SIGNAL_TYPE_ID:'signal_type',LINEAR_TYPE_ID:'linear_type',CMPNT_MFR_ID:'mfr',DWG_ID:'drawings',EQUIP_ID:'equipments',LINE_ID:'lines',LOOP_PROC_ID:'loop_proc',LOOP_TYPE_ID:'loop_type',LOOP_FUNC_ID:'loop_func',LOOP_CRITICALITY_ID:'criticality'};
+function openListItems(kind){
+  window.__listKind=kind;
+  fetch('/listitems/'+encodeURIComponent(kind)).then(function(r){return r.text();}).then(function(h){
+    var s=document.getElementById('listslot');
+    if(!s){s=document.createElement('div');s.id='listslot';document.body.appendChild(s);}
+    s.innerHTML=h;
+  });
+}
+function closeListItems(){ var s=document.getElementById('listslot'); if(s) s.innerHTML=''; }
+function pickListItem(v){
+  if(window.__listKind==='loops' && v){ closeListItems(); openLoop(Number(v)); return; }
+  var sel=window.__listSel; if(sel && v){ sel.value=v; sel.dispatchEvent(new Event('change',{bubbles:true})); } closeListItems();
+}
+function decorateSelects(){
+  document.querySelectorAll('#dlgslot select').forEach(function(s){
+    if(s.dataset.decorated) return;
+    var k=LIST_KIND[s.name]; if(!k) return;
+    s.dataset.decorated='1';
+    var row=document.createElement('div'); row.className='selrow';
+    s.parentNode.insertBefore(row,s); row.appendChild(s);
+    var b=document.createElement('button'); b.type='button'; b.className='ellbtn'; b.textContent='...';
+    b.onclick=function(){ window.__listSel=s; openListItems(k); };
+    row.appendChild(b);
+  });
+}
+function navSibling(dir){
+  var f=document.querySelector('#dlgslot form'); if(!f) return;
+  var ids=(f.dataset.siblings||'').split(',').filter(Boolean).map(Number);
+  var i=Number(f.dataset.sibidx||-1);
+  if(i<0){ var parts=(f.getAttribute('action')||'').split('/'); var last=parts[parts.length-1]; i=ids.indexOf(Number(last)); }
+  var j=i+dir; if(j>=0&&j<ids.length) openTag(ids[j]);
+}
+document.body.addEventListener('htmx:afterSwap',function(){setTimeout(decorateSelects,0);});
+window.addEventListener('DOMContentLoaded',decorateSelects);
+function closeDlg(){ document.getElementById('dlgslot').innerHTML = ''; closeListItems(); }
 function submitProps(btn, close){
   window.__pc = close ? 1 : 0;
   var f = btn.closest('form');
@@ -6702,10 +9077,11 @@ function openAdminModal(mode){
     var slot = document.getElementById('dlgslot');
     slot.innerHTML = '<div class="dlgwrap" onclick="if(event.target===this)closeDlg()">' +
       '<div class="dlg" style="width:1100px;max-width:96vw;">' +
-        '<div class="dt"><span>Administration</span>' +
+        '<div class="dt"><span id="adm-title">Administration</span>' +
         '<span class="x" onclick="closeDlg()" style="cursor:pointer;font-weight:bold;padding:0 4px;">&#10005;</span></div>' +
         '<div id="adm-req-note" style="display:none;padding:4px 10px 0;font-size:10px;color:#C00;"></div>' +
-        '<div style="padding:10px;max-height:75vh;overflow:auto;" id="adm-body">Loading...</div>' +
+        '<div id="adm-tools" style="padding:6px 10px 0;"></div>' +
+        '<div style="padding:10px;max-height:70vh;overflow:auto;" id="adm-body">Loading...</div>' +
       '</div></div>';
     loadAdminData(mode, '', '');
     return;
@@ -6720,21 +9096,34 @@ function loadAdminData(mode, groupId, pauId){
   if (!body) return;
   body.innerHTML = '<div style="text-align:center;padding:20px;color:#666;">Loading...</div>';
   var url = '/api/admin/data?mode=' + mode;
-  if (groupId) url += '&group_id=' + groupId;
-  if (pauId) url += '&pau_id=' + pauId;
+  if (groupId !== '' && groupId != null) url += '&group_id=' + groupId;
+  if (pauId !== '' && pauId != null) url += '&pau_id=' + pauId;
   fetch(url)
     .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, d:d}; }); })
     .then(function(res){
       var d = res.d || {};
       if (!res.ok) { body.innerHTML = '<div style="color:#C00;padding:10px;">' + (d.error || 'Error') + '</div>'; return; }
       var rows = d.rows || [], heads = d.headers || [];
+      var meta = (typeof ADM_WRITE_META !== 'undefined') ? ADM_WRITE_META[mode] : null;
+      window.__admMode = mode; window.__admRows = rows; window.__admSel = null; window.__admMeta = meta;
+      var tt = document.getElementById('adm-title');
+      if (tt && d.title) tt.textContent = d.title;
+      var tools = document.getElementById('adm-tools');
+      if (tools) {
+        tools.innerHTML = meta ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
+          + '<button class="tbtn" onclick="admNew()">New...</button>'
+          + '<button class="tbtn" onclick="admEdit()">Edit...</button>'
+          + '<button class="tbtn" onclick="admDelete()">Delete</button>'
+          + '<button class="tbtn" onclick="loadAdminData(window.__admMode, &#39;&#39;, &#39;&#39;)">Refresh</button>'
+          + '<span style="color:#666;font-size:10px;align-self:center;">Select a row, then Edit / Delete.</span></div>' : '';
+      }
       var note = document.getElementById('adm-req-note');
       if (note) {
         if (mode === 'dom_access') {
           note.style.display = 'block';
           note.style.color = '#666';
-          note.innerHTML = 'Read-only mirror of File &gt; Domain Definition... &gt; Access' +
-            (groupId ? ' &#183; <a href="javascript:void(0)" onclick="loadAdminData(&#39;dom_access&#39;,&#39;&#39;,&#39;&#39;)">back to groups</a>' : '');
+          note.innerHTML = 'Access Rights — File &gt; Domain Definition... &gt; Access (edit: select row &gt; Edit)' +
+            (groupId !== '' && groupId != null ? ' &#183; <a href="javascript:void(0)" onclick="loadAdminData(&#39;dom_access&#39;,&#39;&#39;,&#39;&#39;)">back to groups</a>' : '');
         } else note.style.display = 'none';
       }
       var t = document.querySelector('#adm-body table');
@@ -6747,8 +9136,10 @@ function loadAdminData(mode, groupId, pauId){
           '</tr></thead><tbody>';
         rows.forEach(function(r, i){
           var clickable = (mode === 'dom_access' && !pauId);
-          html += '<tr style="cursor:' + (clickable ? 'pointer' : 'default') + ';"' +
-            (clickable ? ' onclick="loadAdminData(&#39;dom_access&#39;,&#39;' + (groupId || r[0]) + '&#39;,&#39;' + (groupId ? r[0] : '') + '&#39;)"' : '') +
+          var sel = !!meta && !clickable;
+          html += '<tr data-idx="' + i + '" style="cursor:' + ((clickable || sel) ? 'pointer' : 'default') + ';"' +
+            (clickable ? ' onclick="loadAdminData(&#39;dom_access&#39;,&#39;' + ((groupId !== '' && groupId != null) ? groupId : r[0]) + '&#39;,&#39;' + ((groupId !== '' && groupId != null) ? r[0] : '') + '&#39;)"'
+                       : (sel ? ' onclick="admSelRow(' + i + ')"' : '')) +
             '>' + r.map(function(c){
               return '<td style="border:1px solid #ccc;padding:2px 6px;">' + escAdm(c == null ? '' : c) + '</td>';
             }).join('') + '</tr>';
@@ -6760,6 +9151,136 @@ function loadAdminData(mode, groupId, pauId){
     .catch(function(e){ body.innerHTML = '<div style="color:#C00;padding:10px;">Error: ' + e.message + '</div>'; });
 }
 function escAdm(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+function tgAdmFileM(){
+  var s=document.getElementById('adm-msub'); if(!s) return;
+  s.style.display=(s.style.display==='none'?'block':'none');
+}
+function tgAdmFile(){
+  var s=document.getElementById('adm-file-sub'); if(!s) return;
+  s.style.display=(s.style.display==='none'?'block':'none');
+}
+function tgAdmGroup(id, el){
+  var g=document.getElementById(id); if(!g) return;
+  var open=(g.style.display!=='none');
+  g.style.display=open?'none':'block';
+  if(el){
+    var label=String(el.innerHTML).replace(/^(?:&#9656;|&#9662;|▸|▾)\\s*/,'');
+    el.innerHTML=(open?'&#9656; ':'&#9662; ')+label;
+  }
+}
+function admSelRow(i){
+  document.querySelectorAll('#adm-body tr[data-idx]').forEach(function(tr){ tr.style.background=''; });
+  var tr=document.querySelector('#adm-body tr[data-idx="'+i+'"]');
+  if(tr) tr.style.background='#DEEAF6';
+  window.__admSel=i;
+}
+function admKeyOf(row){
+  var m=window.__admMeta||{}, k={}, pi=m.pkIdx||0;
+  if(!Array.isArray(pi)) pi=[pi];
+  (m.pk||[]).forEach(function(p,i){ k[p]=row[pi[i]]; });
+  return k;
+}
+function admNew(){ admForm('create', {}); }
+function admEdit(){
+  if(window.__admSel==null){ alert('Pilih baris dulu / select a row first.'); return; }
+  admForm('update', admKeyOf(window.__admRows[window.__admSel]));
+}
+function admDelete(){
+  if(window.__admSel==null){ alert('Pilih baris dulu / select a row first.'); return; }
+  if(!confirm('Hapus record ini / delete this record?')) return;
+  var k=admKeyOf(window.__admRows[window.__admSel]);
+  fetch('/api/admin/record',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode:window.__admMode,action:'delete',key:k,values:{}})})
+    .then(function(r){ return r.json().then(function(d){ return {ok:r.ok,d:d}; }); })
+    .then(function(res){
+      if(!res.ok || res.d.error){ alert((res.d&&res.d.error)||'Delete failed'); return; }
+      closeDlg();
+      loadAdminData(window.__admMode, '', '');
+    })
+    .catch(function(e){ alert('Error: '+e.message); });
+}
+function admForm(action, key){
+  var m=window.__admMeta; if(!m) return;
+  var slot=document.getElementById('dlgslot');
+  var row=(action==='update' && window.__admSel!=null) ? window.__admRows[window.__admSel] : null;
+  var ui=m.ui, fields='';
+  var st='style="width:100%;padding:3px;border:1px solid #999;box-sizing:border-box;"';
+  if(ui){
+    fields=(ui.f||[]).map(function(f){
+      var col=f[0], lab=f[1], kind=f[2], ci=-1;
+      (m.cols||[]).forEach(function(c){ if(c.n===col) ci=c.i; });
+      var v=(row && ci>=0 && row[ci]!=null)?row[ci]:'';
+      if(kind==='c'){ return '<label style="display:block;margin:6px 0;font-size:11px;"><input type="checkbox" id="af_'+col+'" '+(String(v).toUpperCase()==='Y'?'checked':'')+'> '+escAdm(lab)+'</label>'; }
+      if(kind==='p'){ return '<label style="display:block;margin-bottom:6px;font-size:11px;">'+escAdm(lab)+'<input type="password" id="af_'+col+'" maxlength="20" value="'+escAdm(v)+'" '+st+'></label>'
+        +'<label style="display:block;margin-bottom:6px;font-size:11px;">Verify new password<input type="password" id="afv_'+col+'" maxlength="20" '+st+'></label>'; }
+      if(kind==='a'){ return '<label style="display:block;margin-bottom:6px;font-size:11px;">'+escAdm(lab)+'<textarea id="af_'+col+'" rows="2" '+st+'>'+escAdm(v)+'</textarea></label>'; }
+      if(kind==='dept'){ var opts=(m.dept||[]).map(function(d){return '<option value="'+d[0]+'"'+(String(v)===String(d[0])?' selected':'')+'>'+escAdm(d[1])+'</option>';}).join('');
+        return '<label style="display:block;margin-bottom:6px;font-size:11px;">'+escAdm(lab)+'<select id="af_'+col+'" '+st+'>'+opts+'</select></label>'; }
+      if(kind==='priv'){ var nm=['Denied','View','Modify','Full'];
+        var rd=nm.map(function(n,i){return '<label style="margin-right:10px;font-size:11px;"><input type="radio" name="af_priv" value="'+i+'"'+(String(v)===String(i)?' checked':'')+'> '+n+'</label>';}).join('');
+        return '<div style="margin-bottom:6px;font-size:11px;">'+escAdm(lab)+'<div style="margin-top:3px;">'+rd+'</div></div>'; }
+      var mx=(col==='USER_NAME')?' maxlength="30" oninput="this.value=this.value.toUpperCase()"':'';
+      return '<label style="display:block;margin-bottom:6px;font-size:11px;">'+escAdm(lab)+'<input id="af_'+col+'" value="'+escAdm(v)+'"'+mx+' '+st+'></label>';
+    }).join('');
+  } else {
+    fields=(m.pk||[]).map(function(pk){
+      return '<label style="display:block;margin-bottom:6px;font-size:11px;">'+pk+
+        '<input id="af_'+pk+'" value="'+(key[pk]!=null?escAdm(key[pk]):'')+'" '+(action!=='create'?'readonly style="width:100%;padding:3px;border:1px solid #bbb;background:#f3f3f3;"':st)+'></label>';
+    }).join('');
+    fields += (m.cols||[]).filter(function(c){return c.i>=0;}).map(function(c){
+      var v=(row && row[c.i]!=null) ? row[c.i] : '';
+      return '<label style="display:block;margin-bottom:6px;font-size:11px;">'+escAdm(c.l)+' <span style="color:#888;">('+escAdm(c.n)+')</span>'+
+        '<input id="af_'+c.n+'" value="'+escAdm(v)+'" '+st+'></label>';
+    }).join('');
+  }
+  var title=(ui?ui.title:(action==='create'?'New Record':'Edit Record'))+' \u2014 '+(action==='create'?'New':'Edit');
+  var bar='<div style="margin-bottom:8px;">'
+   +'<button class="tbtn" onclick="admNew()">New</button> '
+   +'<button class="tbtn" onclick="admEdit()">Edit</button> '
+   +'<button class="tbtn" onclick="admDelete()">Delete</button> '
+   +'<button class="tbtn" onclick="admSubmit(&#39;'+action+'&#39;)">Apply</button> '
+   +'<button class="tbtn" onclick="closeDlg()">Close</button></div>';
+  slot.innerHTML='<div class="dlgwrap" onclick="if(event.target===this)closeDlg()"><div class="dlg" style="width:520px;max-width:95vw;">'
+   +'<div class="dt"><span>'+title+'</span>'
+   +'<span class="x" onclick="closeDlg()" style="cursor:pointer;font-weight:bold;padding:0 4px;">&#10005;</span></div>'
+   +'<div style="padding:12px;max-height:70vh;overflow:auto;">'
+   +bar
+   +'<div id="af_err" style="color:#C00;font-size:11px;margin-bottom:8px;display:none;"></div>'
+   +'<div id="af_ok" style="color:#080;font-size:11px;margin-bottom:8px;display:none;">Saved.</div>'
+   +fields
+   +'</div></div></div>';
+}
+function admSubmit(action){
+  var m=window.__admMeta; if(!m){ closeDlg(); return; }
+  var err=document.getElementById('af_err'), okn=document.getElementById('af_ok');
+  if(err) err.style.display='none'; if(okn) okn.style.display='none';
+  var key={}, vals={};
+  if(m.ui){
+    (m.ui.f||[]).forEach(function(f){
+      var col=f[0], kind=f[2], el=document.getElementById('af_'+col);
+      if(kind==='c'){ vals[col]=el&&el.checked?'Y':'N'; return; }
+      if(kind==='priv'){ var r=document.querySelector('input[name="af_priv"]:checked'); vals[col]=r?r.value:'0'; return; }
+      if(kind==='p'){ var v=el?el.value:'', vf=document.getElementById('afv_'+col);
+        if(action==='create' || v!==''){ if(!vf || vf.value!==v){ if(err){err.textContent='Password dan Verify new password tidak sama.';err.style.display='block';} throw new Error('pwd'); } }
+        if(v===''){ return; } vals[col]=v; return; }
+      vals[col]=el?el.value:'';
+    });
+  } else {
+    (m.pk||[]).forEach(function(pk){ var el=document.getElementById('af_'+pk); if(el) key[pk]=el.value; });
+    (m.cols||[]).forEach(function(c){ if(c.i>=0){ var el=document.getElementById('af_'+c.n); if(el) vals[c.n]=el.value; } });
+  }
+  fetch('/api/admin/record',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode:window.__admMode,action:action,key:key,values:vals})})
+    .then(function(r){ return r.json().then(function(d){ return {ok:r.ok,d:d}; }); })
+    .then(function(res){
+      if(!res.ok || res.d.error){ if(err){ err.textContent=(res.d&&res.d.error)||'Save failed'; err.style.display='block'; } else alert('Save failed'); return; }
+      if(okn) okn.style.display='block';
+      loadAdminData(window.__admMode, '', '');
+    })
+    .catch(function(e){ if(e.message==='pwd') return; if(err){ err.textContent='Error: '+e.message; err.style.display='block'; } });
+}
+
 
 function refreshStagingPending(){
   var cont = document.getElementById('staging-pending-content');
@@ -6998,56 +9519,56 @@ var workspaceTabs = [];
 var activeTabId = null;
 
 var KIND_META = {
-  'tags': { title: 'Instruments (Tags)', icon: '🏷️' },
-  'loops': { title: 'Loops', icon: '🔄' },
-  'cables_unit': { title: 'Cables', icon: '🔌' },
-  'panels_cat': { title: 'Panels by Category', icon: '📁' },
-  'uncoupled_cs_tags': { title: 'Uncoupled CS Tags', icon: '⚡' },
+  'tags': { title: 'Instruments (Tags)', icon: 'k_tag' },
+  'loops': { title: 'Loops', icon: 'k_loop' },
+  'cables_unit': { title: 'Cables', icon: 'k_cable' },
+  'panels_cat': { title: 'Panels by Category', icon: 'k_folder' },
+  'uncoupled_cs_tags': { title: 'Uncoupled CS Tags', icon: 'k_bolt' },
   'units_area': { title: 'Units', icon: '🏭' },
   'areas_plant': { title: 'Areas', icon: '🌐' },
-  'loop_instruments': { title: 'Loop Instruments', icon: '🔄' },
-  'tag_documents': { title: 'Tag Documents', icon: '📄' },
-  'functional_req': { title: 'Functional Requirement', icon: '📄' },
-  'loop_layout': { title: 'Loop Layouts', icon: '📄' },
-  'spec_forms': { title: 'Specification Forms', icon: '📄' },
-  'electrical_tags': { title: 'Electrical Tags', icon: '⚡' },
-  'panels_jb': { title: 'Junction Box', icon: '📁' },
-  'panels_mr': { title: 'Marshalling Rack', icon: '📁' },
-  'panels_cab': { title: 'Cabinet', icon: '📁' },
-  'panels_dp': { title: 'Device Panel', icon: '📁' },
-  'panels_dcs': { title: 'DCS', icon: '📁' },
-  'panels_plc': { title: 'PLC', icon: '📁' },
-  'panels_safety': { title: 'Safety System Panel', icon: '📁' },
-  'panels_telecom': { title: 'Telecom Panel', icon: '📁' },
-  'panels_plant_loc': { title: 'Panels by Location', icon: '📁' },
-  'panels_plant_cat': { title: 'Panels by Category', icon: '📁' },
-  'cables_plant': { title: 'Cables', icon: '🔌' },
-  'cross_cables_plant': { title: 'Cross Cables', icon: '🔗' },
-  'drawings_plant': { title: 'Drawings', icon: '📁' },
-  'telecom_plant': { title: 'Telecom Equipment', icon: '📁' },
-  'proc_equip_plant': { title: 'Process Equipment', icon: '📁' },
-  'lines_plant': { title: 'Lines', icon: '📁' },
-  'fieldbus_plant': { title: 'Fieldbus Segments', icon: '📁' },
-  'hookups_plant': { title: 'Hook-Ups', icon: '📁' },
-  'pids_plant': { title: 'P&IDs', icon: '📁' },
-  'controllers_plant': { title: 'Controllers', icon: '📁' },
-  'dwg_blocks_plant': { title: 'Drawing Block Types', icon: '📁' },
-  'elec_equip_plant': { title: 'Electrical Equipment', icon: '📁' },
-  'test_equip_plant': { title: 'Test Equipment', icon: '📁' },
-  'panels_loc': { title: 'Panels by Location', icon: '📁' },
-  'cross_cables_unit': { title: 'Cross Cables', icon: '🔗' },
-  'drawings_unit': { title: 'Drawings', icon: '📁' },
-  'telecom_unit': { title: 'Telecom Equipment', icon: '📁' },
-  'proc_equip_unit': { title: 'Process Equipment', icon: '📁' },
-  'lines_unit': { title: 'Lines', icon: '📁' },
-  'fieldbus_unit': { title: 'Fieldbus Segments', icon: '📁' },
-  'pids_unit': { title: 'P&IDs', icon: '📁' },
-  'controllers_unit': { title: 'Controllers', icon: '📁' },
-  'dwg_blocks_unit': { title: 'Drawing Block Types', icon: '📁' },
-  'elec_equip_unit': { title: 'Electrical Equipment', icon: '📁' },
-  'test_equip_unit': { title: 'Test Equipment', icon: '📁' },
-  'hookups_unit': { title: 'Hook-Ups', icon: '📁' },
-  'ede': { title: 'Engineering Data Editor (EDE)', icon: '📊' }
+  'loop_instruments': { title: 'Loop Instruments', icon: 'k_loop' },
+  'tag_documents': { title: 'Tag Documents', icon: 'k_doc' },
+  'functional_req': { title: 'Functional Requirement', icon: 'k_doc' },
+  'loop_layout': { title: 'Loop Layouts', icon: 'k_doc' },
+  'spec_forms': { title: 'Specification Forms', icon: 'k_doc' },
+  'electrical_tags': { title: 'Electrical Tags', icon: 'k_bolt' },
+  'panels_jb': { title: 'Junction Box', icon: 'k_folder' },
+  'panels_mr': { title: 'Marshalling Rack', icon: 'k_folder' },
+  'panels_cab': { title: 'Cabinet', icon: 'k_folder' },
+  'panels_dp': { title: 'Device Panel', icon: 'k_folder' },
+  'panels_dcs': { title: 'DCS', icon: 'dcs' },
+  'panels_plc': { title: 'PLC', icon: 'k_folder' },
+  'panels_safety': { title: 'Safety System Panel', icon: 'k_folder' },
+  'panels_telecom': { title: 'Telecom Panel', icon: 'k_folder' },
+  'panels_plant_loc': { title: 'Panels by Location', icon: 'k_folder' },
+  'panels_plant_cat': { title: 'Panels by Category', icon: 'k_folder' },
+  'cables_plant': { title: 'Cables', icon: 'k_cable' },
+  'cross_cables_plant': { title: 'Cross Cables', icon: 'k_link' },
+  'drawings_plant': { title: 'Drawings', icon: 'k_folder' },
+  'telecom_plant': { title: 'Telecom Equipment', icon: 'k_folder' },
+  'proc_equip_plant': { title: 'Process Equipment', icon: 'k_folder' },
+  'lines_plant': { title: 'Lines', icon: 'k_folder' },
+  'fieldbus_plant': { title: 'Fieldbus Segments', icon: 'k_folder' },
+  'hookups_plant': { title: 'Hook-Ups', icon: 'k_folder' },
+  'pids_plant': { title: 'P&IDs', icon: 'k_folder' },
+  'controllers_plant': { title: 'Controllers', icon: 'k_folder' },
+  'dwg_blocks_plant': { title: 'Drawing Block Types', icon: 'k_folder' },
+  'elec_equip_plant': { title: 'Electrical Equipment', icon: 'k_folder' },
+  'test_equip_plant': { title: 'Test Equipment', icon: 'k_folder' },
+  'panels_loc': { title: 'Panels by Location', icon: 'k_folder' },
+  'cross_cables_unit': { title: 'Cross Cables', icon: 'k_link' },
+  'drawings_unit': { title: 'Drawings', icon: 'k_folder' },
+  'telecom_unit': { title: 'Telecom Equipment', icon: 'k_folder' },
+  'proc_equip_unit': { title: 'Process Equipment', icon: 'k_folder' },
+  'lines_unit': { title: 'Lines', icon: 'k_folder' },
+  'fieldbus_unit': { title: 'Fieldbus Segments', icon: 'k_folder' },
+  'pids_unit': { title: 'P&IDs', icon: 'k_folder' },
+  'controllers_unit': { title: 'Controllers', icon: 'k_folder' },
+  'dwg_blocks_unit': { title: 'Drawing Block Types', icon: 'k_folder' },
+  'elec_equip_unit': { title: 'Electrical Equipment', icon: 'k_folder' },
+  'test_equip_unit': { title: 'Test Equipment', icon: 'k_folder' },
+  'hookups_unit': { title: 'Hook-Ups', icon: 'k_folder' },
+  'ede': { title: 'Engineering Data Editor (EDE)', icon: 'k_ede' }
 };
 
 function renderWorkspaceTabBar(){
@@ -7057,7 +9578,7 @@ function renderWorkspaceTabBar(){
   workspaceTabs.forEach(function(t){
     var isActive = (t.id === activeTabId);
     html += '<div class="tab' + (isActive ? ' active' : '') + '" data-tid="' + escapeHtml(t.id) + '" onclick="switchWorkspaceTab(this.dataset.tid)">';
-    html += '<span style="margin-right:4px;">' + (t.icon || '📑') + '</span>';
+    html += '<span style="margin-right:4px;">' + iconHtml(t.icon || 'k_doc') + '</span>';
     html += '<span>' + escapeHtml(t.title) + '</span>';
     if (t.closable) {
       html += '<span class="tab-close" data-tid="' + escapeHtml(t.id) + '" onclick="closeWorkspaceTab(this.dataset.tid, event)" title="Close worksheet">&#10005;</span>';
@@ -7083,8 +9604,99 @@ function openWorkspaceTab(id, title, url, icon, closable){
   switchWorkspaceTab(id);
 }
 
+// Reports: tree right-click and AI chat both land here. One tab per kind+scope.
+function reportHash(s){
+  var h=5381, i;
+  for(i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0;
+  return Math.abs(h).toString(36);
+}
+function openReportTab(kind, scope, title, rev){
+  if(!window.SPI_REPORTS || !SPI_REPORTS[kind]){
+    toastMsg('Report tidak tersedia'); return;
+  }
+  var f=JSON.stringify(scope||{filters:[],mode:'all'});
+  var url='/report/'+encodeURIComponent(kind)+'?f='+encodeURIComponent(f)
+         +(rev?'&rev='+encodeURIComponent(rev):'');
+  var id='report_'+kind+'_'+reportHash(f+':'+kind);
+  openWorkspaceTab(id, title||(SPI_REPORTS[kind].label+' — '+f), url, SPI_REPORTS[kind].icon||'k_doc', true);
+}
+function reportHost(btn){
+  return btn && btn.closest ? btn.closest('.report-host') : document.querySelector('#main .report-host');
+}
+function edeSave(btn){
+  var host=reportHost(btn), f=host&&host.querySelector('iframe');
+  if(!f||!f.contentDocument){toastMsg('Report belum siap');return;}
+  var d=f.contentDocument;
+  var edits=[], cells=[];
+  d.querySelectorAll('tr[data-cmpnt] td[data-writable="1"].chg').forEach(function(td){
+    var id=(td.closest('tr')||{}).dataset?td.closest('tr').dataset.cmpnt:'';
+    var s=td.querySelector('select');
+    var k=(td.dataset.newKey||'').trim();
+    var v=k || (s?(s.value||'').trim():(td.innerText||td.textContent||'').trim());
+    var orig=(td.dataset.origText||td.dataset.origLabel||td.dataset.orig||'').trim();
+    if(id && /^[0-9]+$/.test(id) && v!==orig){ edits.push({id:Number(id),field:td.dataset.field,value:v}); cells.push(td); }
+  });
+  if(!edits.length){toastMsg('Tidak ada sel yang diubah');return;}
+  if(!confirm('Simpan '+edits.length+' sel ke database?')) return;
+  var unit='';
+  try{
+    var sc=JSON.parse(decodeURIComponent(host.dataset.scope||'{}'));
+    (sc.filters||[]).forEach(function(x){if(x.f==='unit_num')unit=(x.v||[])[0]||'';});
+  }catch(e){}
+  btn.disabled=true; btn.textContent='Menyimpan…';
+  var host=btn.closest?btn.closest('.report-host'):null;
+  var kind=host?(host.dataset.kind||''):'';
+  fetch('/api/report/ede/save',{method:'POST',credentials:'same-origin',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({unit:unit,edits:edits,kind:kind})})
+  .then(function(r){return r.json().then(function(j){return {s:r.status,j:j};});})
+  .then(function(o){
+    var skip={};
+    (o.j.skipped||[]).forEach(function(x){ skip[x.id+'|'+x.field]=1; });
+    cells.forEach(function(td){
+      var tr=td.closest('tr');
+      var id=(tr&&tr.dataset)?tr.dataset.cmpnt:'';
+      if(skip[id+'|'+td.dataset.field]){ td.classList.add('err'); return; }
+      td.classList.remove('err');
+      var label=(td.innerText||td.textContent||'').trim();
+      var fk=(td.dataset.newKey||'').trim();
+      if(td.dataset.lookup){
+        td.dataset.origLabel=label;
+        td.dataset.origKey = (fk && fk !== '__NULL__') ? fk : '';
+      }else{
+        td.dataset.origText=label; td.dataset.orig=label;
+      }
+      delete td.dataset.newKey; delete td.dataset.newLabel;
+      td.classList.remove('chg'); td.classList.add('saved');
+    });
+    if(!o.j.saved && o.j.skipped && o.j.skipped.length){
+      toastMsg('EDE GAGAL: '+String(o.j.skipped[0].reason||'ditolak').slice(0,140));
+      console.error('EDE save skipped', o.j);
+    }else{
+      toastMsg('EDE: '+o.j.saved+' tersimpan'+(o.j.skipped&&o.j.skipped.length?' — '+o.j.skipped.length+' dilewati':''));
+    }
+  })
+  .catch(function(e){cells.forEach(function(td){td.classList.add('err');});toastMsg('EDE gagal: '+e);})
+  .finally(function(){btn.disabled=false;btn.textContent='Simpan EDE';});
+}
+function reportPrint(btn){
+  var f=reportHost(btn) && reportHost(btn).querySelector('iframe');
+  if(f && f.contentWindow) f.contentWindow.print();
+}
+function reportRefresh(btn){
+  var host=reportHost(btn), f=host && host.querySelector('iframe');
+  if(f && f.dataset.src){ f.src=f.dataset.src; toastMsg('Report di-refresh'); }
+}
+function reportClose(btn){
+  var host=reportHost(btn);
+  if(!host) return;
+  var tab=workspaceTabs.find(function(t){ return t.id===activeTabId; });
+  closeWorkspaceTab(tab?tab.id:activeTabId);
+}
+
 function switchWorkspaceTab(id){
   activeTabId = id;
+  syncReportMarks(id);
   renderWorkspaceTabBar();
   var tab = workspaceTabs.find(function(t){ return t.id === id; });
   if (tab && tab.url) {
@@ -7103,6 +9715,7 @@ function closeWorkspaceTab(id, evt){
     if (nextTab) switchWorkspaceTab(nextTab.id);
     else {
       activeTabId = null;
+      syncReportMarks(null);
       var main = document.getElementById('main');
       if (main) main.innerHTML = '<div style="padding:20px;color:#666;">No active worksheet. Select a module from Domain Explorer.</div>';
     }
@@ -7131,7 +9744,7 @@ var currentGridTarget = 'workspace';
 function openGrid(kind, extra, customTitle, target){
   target = target || 'workspace';
   currentGridTarget = target;
-  var meta = KIND_META[kind] || { title: kind, icon: '📊' };
+  var meta = KIND_META[kind] || { title: kind, icon: 'k_ede' };
   var title = customTitle || meta.title;
   var u = '/grid?kind=' + kind + (extra ? '&' + extra : '');
   var tabId = kind + (extra ? '_' + extra.replace(/[^a-zA-Z0-9]/g, '_') : '');
@@ -7520,7 +10133,7 @@ function openFilterModal(kind, label, unitOrAreaId){
       '</div>' +
       '<div class="filter-top-bar">' +
         '<button type="button" class="filter-top-btn" onclick="resetFilterChoices()" title="Clear filter choices (does NOT apply yet)">' +
-          '<span style="font-size:12px;margin-right:3px;">&#9737;&#10005;</span>Clear Filter' +
+          '<svg viewBox="0 0 16 16" width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><path d="M2 3 L14 3 L12 6 L4 6 Z M5 9 L11 9 L9 11 L7 11 Z M7 13 L9 13" fill="none" stroke="#666" stroke-width="1.2"/><circle cx="11" cy="3" r="3" fill="#c00"/><line x1="9.5" y1="1.5" x2="12.5" y2="4.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><line x1="12.5" y1="1.5" x2="9.5" y2="4.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/></svg>Clear Filter' +
         '</button>' +
         '<button type="button" class="filter-top-btn" disabled style="opacity:0.4;cursor:default;">' +
           '<span style="font-size:12px;margin-right:3px;">&#9737;</span>Advanced' +
@@ -7605,8 +10218,7 @@ function renderFilterValControl(op, val){
     return '<input type="text" class="filter-val-input" value="' + v + '">' +
            '<span class="filter-val-clear" title="Clear text" onclick="clearRowInput(this)">&#10005;</span>';
   }
-  return '<select class="filter-val-input"><option value=""></option></select>' +
-         '<span class="filter-val-clear" title="Clear" onclick="clearRowInput(this)">&#10005;</span>';
+  return '<select class="filter-val-input"><option value=""></option></select>';
 }
 
 function onFilterOpChange(sel){
@@ -7636,7 +10248,7 @@ function onFilterOpChange(sel){
       var s = (String(v) === String(val)) ? ' selected' : '';
       html += '<option value="' + String(v).replace(/"/g, '&quot;') + '"' + s + '>' + v + '</option>';
     });
-    html += '</select><span class="filter-val-clear" title="Clear" onclick="clearRowInput(this)">&#10005;</span>';
+    html += '</select>';
     wrap.innerHTML = html;
   }).catch(function(){
     wrap.innerHTML = renderFilterValControl(sel.value, val);
@@ -7878,7 +10490,8 @@ var ctxEl = null;
 // profil per kind: n=New submenu, a=Actions key, r=Reports submenu,
 // p=Properties d=Duplicate x=Delete fav=AddFavorites filt=Filter srt=Sort ede=ShowEDE
 // nilai 0 = gray by design (SPI). pa=Project Activities selalu gray.
-var SPI_REPORTS_TAG=['Instrument Index','Instrument Data Sheet','Specification Sheet','Loop Diagram','Hook-Up Drawing','Cable Schedule','I/O List','Wiring Report'];
+// Report menu is registry-driven; only implemented kinds are offered.
+var SPI_REPORTS_TAG=Object.keys(SPI_REPORTS).map(function(k){return SPI_REPORTS[k].label;});
 var SPI_REPORTS_CABLE=['Cable Schedule','Cable Layout Style 1','Cable Layout Style 2'];
 var SPI_REPORTS_DRAWING=['Generate Cable Diagram'];
 var SPI_REPORTS_HOOKUP=['Bill of Material','Hook-Up Tag List','Hook-Up Item List','---','Generate Hook-Up Drawings...','View in CAD Application'];
@@ -7892,7 +10505,10 @@ var SPI_NEW_LINE=['Instrument...'];
 var SPI_NEW_EQUIP=['Instrument...'];
 var SPI_NEW_TAG=['Instrument...']; // TODO verifikasi live isi New utk leaf tag
 var SPI_NEW_SPEC=['Specification Form...']; // TODO verifikasi live
-var SPI_NEW_PANEL=['Junction Box...','Marshalling Rack...','Cabinet...','Device Panel...','DCS Panel...','PLC Panel...','Safety System Panel...','Telecom Panel...']; // TODO verifikasi live
+var SPI_NEW_PANEL_CAT=['Junction Box...','Marshalling Rack...','Cabinet...','Device Panel...','DCS Panel...','PLC Panel...','Safety System Panel...','Telecom Panel...'];
+var SPI_NEW_PANEL_LEAF=['Rack...','Terminal Strip...','Apparatus Group...','Wiring Equipment...','Connector...','Device Panel (Conventional)...','Device Panel (Plug-and-Socket)...','Multi-Input (Conventional)...','Multi-Input (Plug-and-Socket)...','Junction Box (Plug-and-Socket)...'];
+var SPI_NEW_PCAT={panels_jb:['Junction Box (Generic)...','Junction Box (Plug-and-Socket)...'],panels_mr:['Marshalling Rack...'],panels_cab:['Cabinet...'],panels_dp:['Device Panel (Conventional)...','Device Panel (Plug-and-Socket)...','Multi-Input (Conventional)...','Multi-Input (Plug-and-Socket)...'],panels_dcs:['DCS Panel...'],panels_plc:['PLC Panel...'],panels_safety:['Safety System Panel...'],panels_telecom:['Telecom Panel...']};
+var SPI_NEW_FOLDER={loops:['Loop...'],functional_req:['Instrument...'],cables_plant:SPI_NEW_CABLE,loop_layout:['Loop Layout...'],uncoupled_cs_tags:['Instrument...'],fieldbus_unit:['Fieldbus Segment...'],fieldbus_plant:['Fieldbus Segment...'],controllers_unit:['Controller...'],controllers_plant:['Controller...'],tags:['Instrument...'],cables_unit:SPI_NEW_CABLE,cross_cables_plant:SPI_NEW_CABLE,drawings_plant:SPI_NEW_DRAWING,dwg_blocks_plant:SPI_NEW_DRAWING,reference_docs_plant:['Reference Doc','reference_docs_units'],hookups_plant:SPI_NEW_HOOKUP,lines_plant:SPI_NEW_LINE,proc_equip_plant:SPI_NEW_EQUIP,spec_forms:SPI_NEW_SPEC,electrical_tags:['Instrument...']};
 var SPI_CTX={
   tags:{n:SPI_NEW_TAG,a:'instrument_tag',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   tag_children:{n:SPI_NEW_TAG,a:'instrument_tag',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
@@ -7900,27 +10516,32 @@ var SPI_CTX={
   hookup_tags:{n:SPI_NEW_TAG,a:'instrument_tag',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   electrical_tags:{n:SPI_NEW_TAG,a:'instrument_tag',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   functional_req:{n:SPI_NEW_TAG,a:'instrument_tag',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  uncoupled_cs_tags:{n:0,a:0,r:0,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  uncoupled_cs_tags:{n:['Instrument...'],a:0,r:0,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   instrument_tag:{n:SPI_NEW_TAG,a:'instrument_tag',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  loops:{n:['Instrument...'],a:'loop',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  loop_layout:{n:0,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  loops:{n:['Loop...'],a:'loop',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  loop_layout:{n:['Loop Layout...'],a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   cables_unit:{n:SPI_NEW_CABLE,a:'cable',r:SPI_REPORTS_CABLE,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   cable_types:{n:SPI_NEW_CABLE,a:'cable',r:SPI_REPORTS_CABLE,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   cables_plant:{n:SPI_NEW_CABLE,a:'cable',r:SPI_REPORTS_CABLE,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   cross_cables_unit:{n:SPI_NEW_CABLE,a:'cable',r:SPI_REPORTS_CABLE,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   cross_cables_plant:{n:SPI_NEW_CABLE,a:'cable',r:SPI_REPORTS_CABLE,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_jb:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_mr:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_cab:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_dp:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_dcs:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_plc:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_safety:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_telecom:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_cat:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_loc:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_plant_loc:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  panels_plant_cat:{n:SPI_NEW_PANEL,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_jb:{n:SPI_NEW_PCAT.panels_jb,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_mr:{n:SPI_NEW_PCAT.panels_mr,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_cab:{n:SPI_NEW_PCAT.panels_cab,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_dp:{n:SPI_NEW_PCAT.panels_dp,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_dcs:{n:SPI_NEW_PCAT.panels_dcs,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_plc:{n:SPI_NEW_PCAT.panels_plc,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_safety:{n:SPI_NEW_PCAT.panels_safety,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_telecom:{n:SPI_NEW_PCAT.panels_telecom,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panels_cat:{n:SPI_NEW_PANEL_CAT,a:0,r:0,p:1,d:0,x:0,fav:0,filt:1,srt:1,ede:1},
+  panels_loc:{n:SPI_NEW_PANEL_LEAF,a:0,r:0,p:1,d:0,x:0,fav:0,filt:1,srt:1,ede:1},
+  panels_plant_loc:{n:SPI_NEW_PANEL_LEAF,a:0,r:0,p:1,d:0,x:0,fav:0,filt:1,srt:1,ede:1},
+  panels_plant_cat:{n:SPI_NEW_PANEL_CAT,a:0,r:0,p:1,d:0,x:0,fav:0,filt:1,srt:1,ede:1},
+  panel_racks:{n:SPI_NEW_PANEL_LEAF,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  panel_strips:{n:SPI_NEW_PANEL_LEAF,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  apparatus_strips:{n:SPI_NEW_PANEL_LEAF,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  strip_channels:{n:SPI_NEW_PANEL_LEAF,a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  channel_terms:{n:0,a:0,r:0,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   spec_forms:{n:SPI_NEW_SPEC,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   spec_plant:{n:SPI_NEW_SPEC,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   drawings_unit:{n:SPI_NEW_DRAWING,a:0,r:0,p:0,d:0,x:0,fav:0,custom:1,filt:1,srt:1,ede:1},
@@ -7930,16 +10551,22 @@ var SPI_CTX={
   drawing_docs:{n:0,a:SPI_ACT_DRAWING_LEAF,r:SPI_REPORTS_DRAWING,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   datasheet_docs:{n:0,a:SPI_ACT_DRAWING_LEAF,r:SPI_REPORTS_DRAWING,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   tag_documents:{n:0,a:SPI_ACT_DRAWING_LEAF,r:SPI_REPORTS_DRAWING,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  pids_unit:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
-  pids_plant:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
-  pids_units:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
-  pids_areas:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  reference_docs_units:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  reference_docs_plant:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  reference_docs_types:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  reference_doc_tags:{n:SPI_NEW_PID,a:0,r:0,p:1,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   hookups_unit:{n:SPI_NEW_HOOKUP,a:SPI_ACT_HOOKUP,r:SPI_REPORTS_HOOKUP,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   hookups_plant:{n:SPI_NEW_HOOKUP,a:SPI_ACT_HOOKUP,r:SPI_REPORTS_HOOKUP,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   hookup_typical:{n:SPI_NEW_HOOKUP,a:SPI_ACT_HOOKUP,r:SPI_REPORTS_HOOKUP,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
+  fieldbus_unit:{n:['Fieldbus Segment...'],a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  fieldbus_plant:{n:['Fieldbus Segment...'],a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   hookup_types:{n:SPI_NEW_HOOKUP,a:SPI_ACT_HOOKUP,r:SPI_REPORTS_HOOKUP,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
-  controllers_unit:{n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
-  controllers_plant:{n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  controllers_unit:{n:['Controller...'],a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  controllers_plant:{n:['Controller...'],a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  plant:{n:['Area...'],a:0,r:SPI_REPORTS_TAG,p:0,d:0,x:0,fav:0,filt:1,srt:1,ede:0},
+  area:{n:['Unit...'],a:0,r:SPI_REPORTS_TAG,p:0,d:0,x:0,fav:0,filt:1,srt:1,ede:0},
+  unit:{n:0,a:0,r:SPI_REPORTS_TAG,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
+  units_area:{n:0,a:0,r:SPI_REPORTS_TAG,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   ctrl_units:{n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   ctrl_panels:{n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
   ctrl_areas:{n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1},
@@ -7950,9 +10577,19 @@ var SPI_CTX={
   proc_equip_plant:{n:SPI_NEW_EQUIP,a:0,r:0,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1},
   equip_types:{n:SPI_NEW_EQUIP,a:0,r:0,p:1,d:1,x:1,fav:1,filt:1,srt:1,ede:1}
 };
-function ctxProfile(kind){ return SPI_CTX[kind] || {n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1}; }
+function ctxProfile(kind, leaf){
+  var base=(kind||'').replace(/^folder_/,'');
+  var dfolder={n:(SPI_NEW_FOLDER[base]||0),a:0,r:0,p:0,d:0,x:0,fav:0,filt:1,srt:1,ede:1};
+  if(kind && kind.indexOf('folder_')===0){
+    if(SPI_NEW_PCAT[base]) return {n:SPI_NEW_PCAT[base],a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:0,x:0,fav:0,custom:1,filt:1,srt:1,ede:1};
+    if(base==='panels_cat'||base==='panels_loc'||base==='panels_plant_loc'||base==='panels_plant_cat') return SPI_CTX[base];
+    return dfolder;
+  }
+  if(SPI_NEW_PCAT[base] && !leaf) return {n:SPI_NEW_PCAT[base],a:'junction_box',r:SPI_REPORTS_TAG,p:1,d:0,x:0,fav:0,custom:1,filt:1,srt:1,ede:1};
+  return SPI_CTX[kind] || {n:0,a:0,r:0,p:0,d:0,x:0,fav:1,filt:1,srt:1,ede:1};
+}
 function ctxBtn(label,fn,on){ return on ? '<button onclick="'+fn+'">'+label+'</button>' : '<span class="dis">'+label+'</span>'; }
-function ctxSubBtn(label,key,on){ return on ? '<button class="has-sub" onclick="ctxShowSub(\''+key+'\')" onmouseenter="ctxShowSub(\''+key+'\')">'+label+'</button>' : '<span class="dis">'+label+'</span>'; }
+function ctxSubBtn(label,key,on){ return on ? '<button class="has-sub" onclick="ctxShowSub(\\''+key+'\\')" onmouseenter="ctxShowSub(\\''+key+'\\')">'+label+'</button>' : '<span class="dis">'+label+'</span>'; }
 
 function hideCtx(){ var m=document.getElementById('ctxMenu'); if(m) m.style.display='none'; var f=document.getElementById('ctxActions'); if(f) f.style.display='none'; }
 function hideProps(){ var w=document.getElementById('propsWrap'); if(w) w.style.display='none'; }
@@ -7966,7 +10603,7 @@ function openCtxMenu(node, cx, cy){
   var pu = node.closest('ul.sub-tree[id^="item-children-"]');
   var fkind='', fscope=0;
   if(pu){ var mm = pu.id.match(/^item-children-(.+)-(\\d+)-(unit|plant)_\\d+$/); if(mm){ fkind=mm[1]; fscope=+mm[2]; } }
-  var pr = ctxProfile(kind);
+  var pr = ctxProfile(kind, node.classList.contains('leaf'));
   var items = '';
   // SPI skeleton: New | Actions | Reports | Project Activities(gray) || Properties Duplicate Delete || Favorites Filter Sort ShowEDE
   if(pr.n){ items += ctxSubBtn('&#10148; New', 'n', 1); } else { items += '<span class="dis">&#10148; New</span>'; }
@@ -7978,12 +10615,12 @@ function openCtxMenu(node, cx, cy){
   items += ctxBtn('&#128461; Duplicate', 'ctxDuplicate()', pr.d);
   items += ctxBtn('&#128465; Delete', 'ctxDelete()', pr.x);
   items += '<div class="sep"></div>';
-  if(pr.custom){ items += '<span class="dis">&#11088; Add to Custom View</span>'; }
+  if(pr.custom){ items += ctxBtn('&#11088; Add to Custom View', 'ctxCustomView()', 1); }
   else { items += ctxBtn('&#11088; Add to Favorites', 'ctxFav()', pr.fav); }
   if(fkind){ items += '<button onclick="ctxFilter()">&#9661; Filter</button>'; }
   else { items += '<button onclick="ctxFilterNode(&quot;' + kind + '&quot;,&quot;' + name.replace(/"/g,'') + '&quot;,' + id + ')">&#9661; Filter</button>'; }
   items += ctxBtn('&#8645; Sort', 'ctxSortToggle()', pr.srt);
-  items += ctxBtn('&#128462; Show EDE', 'ctxShowEDE()', (pr.ede && EDE_TYPE_MAP[kind]) ? 1 : 0);
+  items += ctxBtn('&#128462; Show EDE', 'ctxShowEDE()', (pr.ede && (EDE_TYPE_MAP[kind]||EDE_TYPE_MAP[(kind||'').replace('folder_','')])) ? 1 : 0);
   items += '<div class="sep"></div>';
   items += '<button onclick="ctxOpen()">&#128194; Open in Workspace</button>';
   items += '<button onclick="ctxCopy()">&#128203; Copy Name</button>';
@@ -7997,7 +10634,6 @@ function openCtxMenu(node, cx, cy){
 document.addEventListener('contextmenu', function(e){
   var node = e.target.closest ? e.target.closest('.tree-row .node') : null;
   if(!node || !node.dataset || !node.dataset.kind){ return; } // biarkan menu bawaan di tempat lain
-  if(/toggleItemNode|toggleFolderNode/.test(node.getAttribute('onclick')||'')){ return; } // folder grouping: bukan item
   e.preventDefault();
   openCtxMenu(node, e.clientX, e.clientY);
 });
@@ -8010,7 +10646,6 @@ document.addEventListener('touchstart', function(e){
   clearTimeout(_lpTimer); _lpTimer=null; _lpFired=false;
   var node = e.target.closest ? e.target.closest('.tree-row .node') : null;
   if(!node || !node.dataset || !node.dataset.kind){ return; }
-  if(/toggleItemNode|toggleFolderNode/.test(node.getAttribute('onclick')||'')){ return; } // folder grouping: tap = expand, bukan menu
   var t=e.touches[0]; _lpNode=node; _lpX=t.clientX; _lpY=t.clientY;
   _lpTimer=setTimeout(function(){ _lpFired=true; if(navigator.vibrate)navigator.vibrate(30); openCtxMenu(_lpNode,_lpX,_lpY); }, 500);
 }, {passive:true});
@@ -8030,7 +10665,7 @@ function ctxTarget(){
   var pu=ctxEl.closest('ul.sub-tree[id^="item-children-"]');
   var fk='', fs=0;
   if(pu){ var mm=pu.id.match(/^item-children-(.+)-(\\d+)-(unit|plant)_\\d+$/); if(mm){fk=mm[1];fs=+mm[2];} }
-  return {kind:ctxEl.dataset.kind, id:ctxEl.dataset.id, name:ctxEl.dataset.name||'', fk:fk, fs:fs};
+  return {kind:ctxEl.dataset.kind, id:ctxEl.dataset.id, name:ctxEl.dataset.name||'', fk:fk, fs:fs, leaf:ctxEl.classList.contains('leaf')};
 }
 var PROPS_KIND_MAP={loops:'loop',loop_layout:'loop',tags:'tag',tag_children:'tag',functional_req:'tag',electrical_tags:'tag',
   spec_forms:'spec',spec_plant:'spec',uncoupled_cs_tags:'cstag',
@@ -8039,7 +10674,7 @@ var PROPS_KIND_MAP={loops:'loop',loop_layout:'loop',tags:'tag',tag_children:'tag
   drawings_unit:'drawing',drawings_plant:'drawing',drawing_docs:'drawing',datasheet_docs:'drawing',pids_unit:'drawing',pids_plant:'drawing',pids_units:'drawing',pids_areas:'drawing',
   hookup_typical:'hookup',hookups_unit:'hookup',hookups_plant:'hookup',
   controllers_unit:'controller',controllers_plant:'controller',ctrl_panels:'controller',
-  lines_unit:'line',lines_plant:'line',proc_equip_unit:'equipment',proc_equip_plant:'equipment',equip_types:'equipment'};
+  lines_unit:'line',lines_plant:'line',line_types:'line',line_tags:'tag',proc_equip_unit:'equipment',proc_equip_plant:'equipment',equip_types:'equipment',equip_tags:'tag'};
 function ctxProps(){
   var t=ctxTarget(); if(!t)return; hideCtx();
   var pk=PROPS_KIND_MAP[t.kind];
@@ -8057,17 +10692,18 @@ function ctxFilter(){
   var t=ctxTarget(); if(!t||!t.fk) return; hideCtx();
   openFilterModal(t.fk, t.name, t.fs);
 }
-function ctxFilterNode(kind,name,id){ hideCtx(); openFilterModal(kind,name,id); }
+function ctxFilterNode(kind,name,id){ hideCtx(); if(kind && kind.indexOf('folder_')===0) kind=kind.slice(7); openFilterModal(kind,name,id); }
 function ctxOpen(){
   var t=ctxTarget(); if(!t) return; hideCtx();
   var map={tags:'tags',loops:'loops',cables_unit:'cables_unit',cable_types:'cables_unit',panels_cat:'panels_cat',
     panels_jb:'panels_cat',panels_mr:'panels_cat',panels_cab:'panels_cat',panels_dp:'panels_cat',panels_dcs:'panels_cat',
     drawings_unit:'drawings_unit',drawing_types:'drawings_unit',drawing_docs:'drawings_unit',datasheets_unit:'drawings_unit',
-    lines_unit:'lines_unit',line_types:'lines_unit',proc_equip_unit:'proc_equip_unit',equip_types:'proc_equip_unit',
+    lines_unit:'lines_unit',line_types:'lines_unit',line_tags:'lines_unit',proc_equip_unit:'proc_equip_unit',equip_types:'proc_equip_unit',equip_tags:'proc_equip_unit',
     controllers_unit:'controllers_unit',ctrl_areas:'controllers_unit',ctrl_units:'controllers_unit',ctrl_panels:'controllers_unit',
     elec_equip_unit:'elec_equip_unit',elec_types:'elec_equip_unit',hookups_unit:'hookups_unit',hookup_types:'hookups_unit',
     pids_unit:'pids_unit'};
   var k=map[t.kind]||t.kind;
+  if(k.indexOf('folder_')===0) k=k.slice(7);
   window.location.href='/grid?kind='+encodeURIComponent(k);
 }
 function ctxCopy(){
@@ -8079,11 +10715,11 @@ function toastMsg(s){ var d=document.createElement('div'); d.textContent=s; d.st
 var EDE_TYPE_MAP={
   tags:125,tag_children:125,instrument_tag:125,functional_req:125,electrical_tags:125,spec_forms:125,spec_plant:125,
   loops:126,loop_layout:126,
-  cables_unit:3,cable_types:3,
-  panels_jb:41,panels_mr:4,panels_cab:4,panels_dp:4,panels_dcs:4,panels_cat:4,panels_edp:4,panels_telecom:4,panels_loc:4,
+  cables_unit:3,cables_plant:3,cable_types:3,cross_cables_unit:3,cross_cables_plant:3,
+  panels_jb:41,panels_mr:4,panels_cab:4,panels_dp:4,panels_dcs:4,panels_cat:4,panels_edp:4,panels_telecom:4,panels_loc:4,panels_plc:4,panels_safety:4,panels_plant_cat:4,panels_plant_loc:4,panel_racks:4,panel_strips:4,apparatus_strips:4,strip_channels:4,channel_terms:4,
   ctrl_units:13,controllers_unit:13,controllers_plant:13,ctrl_panels:13,ctrl_areas:13,uncoupled_cs_tags:13,
-  lines_unit:14,lines_plant:14,line_types:14,
-  proc_equip_unit:2,equip_types:2,
+  lines_unit:14,lines_plant:14,line_types:14,line_tags:14,fieldbus_unit:13,fieldbus_plant:13,
+  proc_equip_unit:2,proc_equip_plant:2,equip_types:2,equip_tags:2,
   elec_equip_unit:150,elec_types:150,
   drawings_unit:116,drawings_plant:116,drawing_docs:116,datasheet_docs:116,pids_unit:116,pids_plant:116,
   hookup_typical:17,hookups_unit:17,hookups_plant:17,hookup_types:17
@@ -8093,7 +10729,7 @@ function _edeEsc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/
 function ctxShowEDE(){
   var t=ctxTarget(); if(!t) return;
   hideCtx();
-  var defType=EDE_TYPE_MAP[t.kind]||0;
+  var defType=EDE_TYPE_MAP[t.kind]||EDE_TYPE_MAP[(t.kind||'').replace('folder_','')]||0;
   fetch('/api/ede_meta').then(function(r){return r.json();}).then(function(m){
     EDE_META=m;
     var dlg=document.getElementById('edeDlg');
@@ -8148,7 +10784,7 @@ var KIND_ACTION_MAP = {
 };
 function ctxShowSub(key){
   var t=ctxTarget(); if(!t) return;
-  var pr=ctxProfile(t.kind), list=null;
+  var pr=ctxProfile(t.kind, t.leaf), list=null;
   if(key==='n'){ list=pr.n||null; }
   else if(key==='r'){ list=pr.r||null; }
   else if(key==='a'){ list=pr.a ? SPI_ACTIONS[pr.a] : null; }
@@ -8159,7 +10795,7 @@ function ctxShowSub(key){
   for(var i=0;i<list.length;i++){ var a=list[i];
     if(a==='---'){ h+='<div class="sep"></div>'; }
     else if(/\\(disabled\\)$/.test(a)){ h+='<span class="dis">'+a.replace(/ \\(disabled\\)$/,'')+'</span>'; }
-    else { h+='<button data-name="'+a.replace(/"/g,'&quot;')+'" onclick="ctxRun(this,\''+key+'\')">'+a+'</button>'; }
+    else { h+='<button data-name="'+a.replace(/"/g,'&quot;')+'" onclick="ctxRun(this,\\''+key+'\\')">'+a+'</button>'; }
   }
   f.innerHTML=h; f.style.display='block';
   var m=document.getElementById('ctxMenu'); var mr=m.getBoundingClientRect();
@@ -8168,11 +10804,43 @@ function ctxShowSub(key){
   var y=Math.min(mr.top, window.innerHeight-fh-4);
   f.style.left=Math.max(2,x)+'px'; f.style.top=Math.max(2,y)+'px';
 }
+function reportScopeFromCtx(t, kind){
+  var k=t.kind||'', n=t.name||'', m=n.match(/\\b(\\d{3,4})\\b/), f;
+  var u=(m ? m[1] : '') || window.SPI_ACTIVE_UNIT || '';
+  // Report dari Tree Plant/Area: scope ORF default (project gate di generator).
+  // Report dari Tree Unit: unit number dari nama node, fallback active unit.
+  // Report dari Tree Loop: Instrument Index tetap per UNIT AKTIF, bukan per loop.
+  if(SPI_REPORTS[kind]){
+    if(k==='plant'||k==='area'||k==='units_area') return {filters:[],mode:'all'};
+    if(k==='unit') return /^\\d{3,4}$/.test(u) ? {filters:[{f:'unit_num',op:'eq',v:[u]}],mode:'all'} : {filters:[],mode:'all'};
+    if(k.indexOf('loop')>=0 && kind==='instrument_index' && /^\\d{3,4}$/.test(window.SPI_ACTIVE_UNIT||''))
+      return {filters:[{f:'unit_num',op:'eq',v:[SPI_ACTIVE_UNIT]}],mode:'all'};
+  }
+  if(k.indexOf('tag')>=0 || k.indexOf('instrument')>=0 || PROPS_KIND_MAP[k]==='tag')
+    f='tag_id';
+  else if(k.indexOf('loop')>=0) f='loop_id';
+  else if(k.indexOf('drawing')>=0 || k.indexOf('dwg')>=0) f='dwg_type_id';
+  else if(m) f='unit_num';
+  if(!f) return {filters:[],mode:'all'};
+  var v=(f==='unit_num' && m) ? m[1] : n;
+  return {filters:[{f:f,op:'eq',v:[v]}],mode:'all'};
+}
 function ctxRun(btn,key){
   var name=btn.getAttribute('data-name'); hideCtx();
   if(key==='a'){ toastMsg('SPI action: '+name+' — eksekusi menyusul'); }
   else if(key==='n'){ toastMsg('New '+name+' — eksekusi menyusul'); }
+  else if(key==='r'){
+    var kind=_kindForLabelJS(name);
+    if(!kind){ toastMsg('Report belum tersedia: '+name); return; }
+    var t=ctxTarget()||{kind:'',name:''};
+    openReportTab(kind, reportScopeFromCtx(t, kind), SPI_REPORTS[kind].label+' — '+t.name);
+  }
   else { toastMsg('Report: '+name+' — eksekusi menyusul'); }
+}
+function _kindForLabelJS(label){
+  var keys=Object.keys(SPI_REPORTS||{}), i;
+  for(i=0;i<keys.length;i++) if(SPI_REPORTS[keys[i]].label===label) return keys[i];
+  return null;
 }
 function ctxDuplicate(){
   var t=ctxTarget(); if(!t) return; hideCtx();
@@ -8191,6 +10859,16 @@ function ctxFav(){
     arr.push(e); localStorage.setItem(k,JSON.stringify(arr));
     toastMsg('Ditambahkan ke Favorites: '+t.name);
   }catch(err){ toastMsg('Favorites gagal: '+err); }
+}
+function ctxCustomView(){
+  var t=ctxTarget(); if(!t) return; hideCtx();
+  try{
+    var k='webspi_custom_view', arr=JSON.parse(localStorage.getItem(k)||'[]');
+    var e={kind:t.kind,id:t.id,name:t.name};
+    for(var i=0;i<arr.length;i++){ if(arr[i].kind===e.kind && String(arr[i].id)===String(e.id)){ toastMsg('Sudah ada di Custom View'); return; } }
+    arr.push(e); localStorage.setItem(k,JSON.stringify(arr));
+    toastMsg('Ditambahkan ke Custom View: '+t.name);
+  }catch(err){ toastMsg('Custom View gagal: '+err); }
 }
 function ctxSortToggle(){
   var t=ctxTarget(); if(!t) return; hideCtx();
@@ -8255,7 +10933,7 @@ PROPS_LOOP_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeD
       <span>Loop Number Properties &mdash; {{ f.LOOP_NAME }}</span>
       <span class="x" onclick="closeDlg()" style="cursor:pointer;font-weight:bold;padding:0 4px;">&#10005;</span>
     </div>
-    <form method="post" action="/props/loop/{{ oid }}" hx-post="/props/loop/{{ oid }}" hx-target="#dlgslot" style="margin:0;padding:8px;">
+    <form method="post" action="/props/loop/{{ oid }}" hx-post="/props/loop/{{ oid }}" hx-target="#dlgslot" data-siblings="{{ f.SIBLINGS }}" data-sibidx="{{ f.SIBIDX }}" style="margin:0;padding:8px;">
       {% if saved %}<div style="background:#E6F4EA;border:1px solid #137333;color:#137333;padding:4px;margin-bottom:6px;font-weight:bold;">Saved.</div>{% endif %}
       {% if err %}<div style="background:#FCE8E6;border:1px solid #C5221F;color:#C5221F;padding:4px;margin-bottom:6px;">{{ err }}</div>{% endif %}
       {% if not admin %}<div style="background:#FFF8E1;border:1px solid #F9A825;color:#E65100;padding:4px;margin-bottom:6px;">Read-only: this login has no write access right.</div>{% endif %}
@@ -8267,7 +10945,7 @@ PROPS_LOOP_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeD
             <label style="display:block;margin-bottom:2px;">Loop number:</label>
             <div style="display:flex;gap:3px;">
               <input name="LOOP_NAME" value="{{ f.LOOP_NAME }}" style="flex:1;padding:2px 4px;font-size:11px;font-family:Tahoma;" {% if not admin %}readonly class="ro"{% endif %}>
-              <button type="button" class="tbtn" style="padding:1px 6px;">...</button>
+              <button type="button" class="ellbtn" onclick="window.__listSel=this.previousElementSibling;openListItems('loops')">...</button>
             </div>
           </div>
           <div>
@@ -8378,8 +11056,8 @@ PROPS_LOOP_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeD
           <button type="button" class="tbtn" style="min-width:65px;">Func Req</button>
         </div>
         <div style="display:flex;gap:4px;">
-          <button type="button" class="tbtn" style="min-width:60px;">&lt; Previous</button>
-          <button type="button" class="tbtn" style="min-width:60px;">Next &gt;</button>
+          <button type="button" class="tbtn" style="min-width:60px;" onclick="navSibling(-1)">&lt; Previous</button>
+          <button type="button" class="tbtn" style="min-width:60px;" onclick="navSibling(1)">Next &gt;</button>
           <button type="button" class="tbtn" style="min-width:60px;">Help</button>
         </div>
       </div>
@@ -8408,7 +11086,7 @@ PROPS_TAG_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeDl
       <button type="button" class="ptab-btn" onclick="switchPropsTab(this, 'ptab-assoc')">Associations</button>
     </div>
 
-    <form method="post" action="/props/tag/{{ oid }}" hx-post="/props/tag/{{ oid }}" hx-target="#dlgslot" style="margin:0;padding:8px;">
+    <form method="post" action="/props/tag/{{ oid }}" hx-post="/props/tag/{{ oid }}" hx-target="#dlgslot" data-siblings="{{ f.SIBLINGS }}" data-sibidx="{{ f.SIBIDX }}" style="margin:0;padding:8px;">
       {% if saved %}<div style="background:#E6F4EA;border:1px solid #137333;color:#137333;padding:4px;margin-bottom:6px;font-weight:bold;">Saved.</div>{% endif %}
       {% if err %}<div style="background:#FCE8E6;border:1px solid #C5221F;color:#C5221F;padding:4px;margin-bottom:6px;">{{ err }}</div>{% endif %}
       {% if not admin %}<div style="background:#FFF8E1;border:1px solid #F9A825;color:#E65100;padding:4px;margin-bottom:6px;">Read-only: this login has no write access right.</div>{% endif %}
@@ -8421,6 +11099,7 @@ PROPS_TAG_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeDl
           <div style="display:flex;align-items:center;gap:6px;">
             <label style="width:90px;">Loop number:</label>
             <input value="{{ f.LOOP_NAME }}" style="flex:1;padding:2px 4px;font-size:11px;font-family:Tahoma;" {% if not admin %}readonly class="ro"{% endif %}>
+            <button type="button" class="ellbtn" onclick="{% if f.LOOP_ID %}openLoop({{ f.LOOP_ID }}){% else %}window.__listSel=null;openListItems('loops'){% endif %}">...</button>
             {% if f.LOOP_ID %}<button type="button" class="tbtn" onclick="openLoop({{ f.LOOP_ID }})">Properties...</button>{% endif %}
             <button type="button" class="tbtn" {% if not admin %}disabled{% endif %}>New Loop...</button>
             <button type="button" class="tbtn" {% if not admin %}disabled{% endif %}>Associate...</button>
@@ -8464,12 +11143,10 @@ PROPS_TAG_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeDl
               </div>
               <div>
                 <label style="display:block;margin-bottom:1px;">Status:</label>
-                <select name="CHG_STATUS" style="width:100%;font-size:11px;padding:2px 4px;box-sizing:border-box;font-family:Tahoma;" {% if not admin %}disabled{% endif %}>
-                  <option value="W" {% if f.CHG_STATUS=='W' %}selected{% endif %}>Working</option>
-                  <option value="M" {% if f.CHG_STATUS=='M' %}selected{% endif %}>Modified</option>
-                  <option value="A" {% if f.CHG_STATUS=='A' %}selected{% endif %}>Approved</option>
-                  <option value="D" {% if f.CHG_STATUS=='D' %}selected{% endif %}>Deleted</option>
-                </select>
+                <div class="selrow">
+                  <input value="{{ f.CMPNT_HANDLE_NAME or f.CMPNT_HANDLE_ID }}" readonly class="ro" style="flex:1;padding:2px 4px;font-size:11px;font-family:Tahoma;">
+                  <button type="button" class="ellbtn" onclick="window.__listSel=null;openListItems('handles')">...</button>
+                </div>
               </div>
               <div>
                 <label style="display:block;margin-bottom:1px;">Location:</label>
@@ -8727,8 +11404,8 @@ PROPS_TAG_HTML = """<div class="dlgwrap" onclick="if(event.target===this)closeDl
           <button type="button" class="tbtn" style="min-width:65px;" {% if not admin %}disabled{% endif %}>Delete</button>
         </div>
         <div style="display:flex;gap:4px;">
-          <button type="button" class="tbtn" style="min-width:60px;">&lt; Previous</button>
-          <button type="button" class="tbtn" style="min-width:60px;">Next &gt;</button>
+          <button type="button" class="tbtn" style="min-width:60px;" onclick="navSibling(-1)">&lt; Previous</button>
+          <button type="button" class="tbtn" style="min-width:60px;" onclick="navSibling(1)">Next &gt;</button>
           <button type="button" class="tbtn" style="min-width:60px;">Help</button>
         </div>
       </div>
@@ -8973,6 +11650,21 @@ PROPS_CABLE_HTML = """<div class="dlgwrap" onclick="if(event.target===this)close
             <select disabled style="width:100%;padding:2px;">{% for opt in cable_harness %}<option value="{{ opt[0] }}" {% if opt[0]==f.CABLE_HARNESS_ID %}selected{% endif %}>{{ opt[1]|clean }}</option>{% endfor %}</select></div>
           <div><label style="display:inline-flex;align-items:center;gap:4px;margin-top:14px;"><input type="checkbox" disabled {% if f.INTRINSIC in ['Y','1',1] %}checked{% endif %}> Set as intrinsically safe</label></div>
         </div>
+      </fieldset>
+      <fieldset style="border:1px solid #ACA899;padding:6px 8px;margin:0 0 8px;">
+        <legend style="padding:0 4px;font-weight:bold;">Wiring / Terminals</legend>
+        <div style="margin-bottom:6px;color:#495057;">{{ term_totals }}</div>
+        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+          <thead><tr><th style="text-align:left;border-bottom:1px solid #ACA899;padding:2px 6px;">Cable set</th>
+            <th style="text-align:right;border-bottom:1px solid #ACA899;padding:2px 6px;">Wires</th>
+            <th style="text-align:right;border-bottom:1px solid #ACA899;padding:2px 6px;">Terminals</th>
+            <th style="text-align:right;border-bottom:1px solid #ACA899;padding:2px 6px;">Landings</th></tr></thead>
+          <tbody>{% for s in term_sets %}<tr>
+            <td style="padding:2px 6px;">{{ s[0]|clean }}</td>
+            <td style="text-align:right;padding:2px 6px;">{{ s[1] }}</td>
+            <td style="text-align:right;padding:2px 6px;">{{ s[2] }}</td>
+            <td style="text-align:right;padding:2px 6px;">{{ s[3] }}</td></tr>{% endfor %}</tbody>
+        </table>
       </fieldset>
       <fieldset style="border:1px solid #ACA899;padding:6px 8px;margin:0 0 8px;">
         <legend style="padding:0 4px;font-weight:bold;">External Routing Data</legend>
@@ -9286,4 +11978,4 @@ PROPS_EQUIP_HTML = """<div class="dlgwrap" onclick="if(event.target===this)close
 </div>"""
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8765, debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("WEB_SPI_PORT", "8765")), debug=False)
