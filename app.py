@@ -3651,6 +3651,83 @@ GRID_DEFS["dwg_blocks_plant"] = dict(GRID_DEFS["dwg_blocks_unit"], title="Drawin
 GRID_DEFS["elec_equip_plant"] = dict(GRID_DEFS["elec_equip_unit"], title="Electrical Equipment")
 GRID_DEFS["test_equip_plant"] = dict(GRID_DEFS["test_equip_unit"], title="Test Equipment")
 
+# --- Phase 2: Additional SPI Modules (Calculation, Document Binder, Calibration, Maintenance, DDP) ---
+GRID_DEFS["calc_plant"] = {
+    "title": "Calculation",
+    "sql": """SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) AS [Tag Number],
+                     RTRIM(NVL(c.CMPNT_SERV, '')) AS [Service],
+                     RTRIM(NVL(it.FUNC_TYPE_NAME, '')) AS [Instrument Type],
+                     RTRIM(NVL(l.LOOP_NAME, '')) AS [Loop],
+                     RTRIM(NVL(mfr.CMPNT_MFR_NAME, '')) AS [Manufacturer],
+                     RTRIM(NVL(md.CMPNT_MOD_NAME, '')) AS [Model]
+              FROM <DOMAIN>.COMPONENT c
+              LEFT JOIN <DOMAIN>.INSTRUMENT_TYPE it ON c.CMPNT_TYPE_ID=it.CMPNT_FUNC_TYPE_ID
+              LEFT JOIN <DOMAIN>.LOOP l ON c.LOOP_ID=l.LOOP_ID
+              LEFT JOIN <DOMAIN>.COMPONENT_MFR mfr ON c.CMPNT_MFR_ID=mfr.CMPNT_MFR_ID
+              LEFT JOIN <DOMAIN>.COMPONENT_MOD md ON c.CMPNT_MOD_ID=md.CMPNT_MOD_ID
+              WHERE c.CMPNT_ID > 0""",
+    "cols": ["CMPNT_ID", "Tag Number", "Service", "Instrument Type", "Loop", "Manufacturer", "Model"],
+    "unit_col": "c.UNIT_ID",
+    "order": "c.CMPNT_NAME",
+    "props": "tag"
+}
+GRID_DEFS["binder_plant"] = {
+    "title": "Document Binder",
+    "sql": """SELECT b.BINDER_PKG_ID, RTRIM(b.PKG_NAME) AS [Binder Package],
+                     RTRIM(NVL(b.PKG_DESC, '')) AS [Description],
+                     RTRIM(NVL(b.BINDER_TYPE_FLG, '')) AS [Type],
+                     RTRIM(NVL(b.REQ_NO, '')) AS [Requisition No],
+                     RTRIM(NVL(b.SPEC_CMPNT_PO_NO, '')) AS [PO Number]
+              FROM <DOMAIN>.BINDER_PACKAGE b
+              WHERE b.BINDER_PKG_ID > 0""",
+    "cols": ["BINDER_PKG_ID", "Binder Package", "Description", "Type", "Requisition No", "PO Number"],
+    "unit_col": None,
+    "order": "b.PKG_NAME",
+    "props": None
+}
+GRID_DEFS["calib_plant"] = {
+    "title": "Calibration",
+    "sql": """SELECT t.CALIB_EQUIP_ID, RTRIM(t.CALIB_EQUIP_NAME) AS [Calibration Equipment],
+                     RTRIM(NVL(t.CALIB_EQUIP_DESC, '')) AS [Description],
+                     RTRIM(NVL(t.CALIB_EQUIP_SN, '')) AS [Serial No]
+              FROM <DOMAIN>.CALIBRATION_EQUIPMENT t
+              WHERE t.CALIB_EQUIP_ID > 0""",
+    "cols": ["CALIB_EQUIP_ID", "Calibration Equipment", "Description", "Serial No"],
+    "unit_col": "t.UNIT_ID",
+    "order": "t.CALIB_EQUIP_NAME",
+    "props": None
+}
+GRID_DEFS["maint_plant"] = {
+    "title": "Maintenance",
+    "sql": """SELECT pm.WA_ID, RTRIM(NVL(pm.WA_NO, '')) AS [Work Activity No],
+                     RTRIM(NVL(c.CMPNT_NAME, '')) AS [Tag Number],
+                     RTRIM(NVL(pm.WA_WORK_PM_FLG, '')) AS [PM Flag],
+                     RTRIM(NVL(pm.WA_CALIB_REQUIRED_FLG, '')) AS [Calib Required],
+                     RTRIM(NVL(pm.USER_NAME, '')) AS [User]
+              FROM <DOMAIN>.PREVENTIVE_MAINTENANCE pm
+              LEFT JOIN <DOMAIN>.COMPONENT c ON pm.CMPNT_ID=c.CMPNT_ID
+              WHERE 1=1""",
+    "cols": ["WA_ID", "Work Activity No", "Tag Number", "PM Flag", "Calib Required", "User"],
+    "unit_col": "c.UNIT_ID",
+    "order": "pm.WA_NO",
+    "props": None
+}
+GRID_DEFS["ddp_plant"] = {
+    "title": "Dimensional Data for Piping (DDP)",
+    "sql": """SELECT c.CMPNT_ID, RTRIM(c.CMPNT_NAME) AS [Tag Number],
+                     RTRIM(NVL(c.CMPNT_SERV, '')) AS [Service],
+                     RTRIM(NVL(ln.LINE_NUM, '')) AS [Line Number],
+                     RTRIM(NVL(it.FUNC_TYPE_NAME, '')) AS [Type]
+              FROM <DOMAIN>.COMPONENT c
+              LEFT JOIN <DOMAIN>.LINE ln ON c.LINE_ID=ln.LINE_ID
+              LEFT JOIN <DOMAIN>.INSTRUMENT_TYPE it ON c.CMPNT_TYPE_ID=it.CMPNT_FUNC_TYPE_ID
+              WHERE c.LINE_ID > 0""",
+    "cols": ["CMPNT_ID", "Tag Number", "Service", "Line Number", "Type"],
+    "unit_col": "c.UNIT_ID",
+    "order": "c.CMPNT_NAME",
+    "props": "tag"
+}
+
 OP_MAP = {
     "=": "= '{val}'",
     "<>": "<> '{val}'",
@@ -4087,7 +4164,7 @@ def props_get(kind, oid):
                      WHERE EQUIP_TYPE_ID={tid} ORDER BY EQUIP_NAME FETCH FIRST 500 ROWS ONLY""")
         return render_tpl(PROPS_EQUIP_HTML, oid=oid, f={"EQUIP_ID": eid, "EQUIP_NAME": ename, "EQUIP_DESC": edesc,
                                                           "EQUIP_TYPE_ID": tid, "EQUIP_TYPE_NAME": tname},
-                          admin=False, domain=DOMAIN, saved=False, err="",
+                          admin=admin, domain=DOMAIN, saved=False, err="",
                           equip_types=types or [], equip_rows=rows or [])
 
     if kind == "panel":
@@ -4106,7 +4183,7 @@ def props_get(kind, oid):
         if not rows:
             return "Panel not found", 404
         f = dict(zip(["PANEL_ID","PANEL_NAME","PANEL_TYPE_ID","PANEL_TYPE_NAME","PANEL_MFR_ID","PANEL_MFR_NAME","PANEL_MOD_ID","PANEL_MOD_NAME","PANEL_LOC_ID","PANEL_LOC_NAME","AREA_CLASS_ID","AREA_CLASS_NAME","DIMENSIONS","MOUNTING1","BACKPLANE1","MAX_VOLT","MAX_CURRENT","MAX_POWER","REQUIRES_POWER_SUPPLY","PANEL_NOTE"], rows[0]))
-        return render_tpl(PROPS_PANEL_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_PANEL_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           panel_types=ensure_option_present(get_ref_options("panel_type"), f.get("PANEL_TYPE_ID"), f.get("PANEL_TYPE_NAME")),
                           panel_mfrs=ensure_option_present(get_ref_options("panel_mfr"), f.get("PANEL_MFR_ID"), f.get("PANEL_MFR_NAME")),
                           panel_mods=ensure_option_present(get_ref_options("panel_mod"), f.get("PANEL_MOD_ID"), f.get("PANEL_MOD_NAME")),
@@ -4151,7 +4228,7 @@ def props_get(kind, oid):
         except Exception:
             term_totals = ""
             term_sets = []
-        return render_tpl(PROPS_CABLE_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_CABLE_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           cable_types=ensure_option_present(get_ref_options("cable_type"), f.get("CABLE_TYPE_ID"), f.get("CABLE_TYPE_NAME")),
                           cable_mfrs=ensure_option_present(get_ref_options("cable_mfr"), f.get("CABLE_MFR_ID"), f.get("CABLE_MFR_NAME")),
                           cable_mods=ensure_option_present(get_ref_options("cable_mod"), f.get("CABLE_MOD_ID"), f.get("CABLE_MOD_NAME")),
@@ -4179,7 +4256,7 @@ def props_get(kind, oid):
         if not rows:
             return "Specification form not found", 404
         f = dict(zip(["CMPNT_ID","CMPNT_NAME","LOOP_ID","LOOP_NAME","FUNC_TYPE_ID","FUNC_TYPE_NAME","CMPNT_SERV","CMPNT_LOC_ID","CMPNT_LOC_NAME","CMPNT_SYS_IO_TYPE_ID","CMPNT_SYS_IO_TYPE_NAME","CMPNT_MFR_ID","CMPNT_MFR_NAME","CMPNT_MOD_ID","CMPNT_MOD_NAME","CMPNT_NOTE"], rows[0]))
-        return render_tpl(PROPS_SPEC_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_SPEC_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           loops=ensure_option_present(get_ref_options("loops", f.get("UNIT_ID")), f.get("LOOP_ID"), f.get("LOOP_NAME")),
                           itypes=ensure_option_present(get_ref_options("itype"), f.get("FUNC_TYPE_ID"), f.get("FUNC_TYPE_NAME")),
                           locs=ensure_option_present(get_ref_options("loc"), f.get("CMPNT_LOC_ID"), f.get("CMPNT_LOC_NAME")),
@@ -4199,7 +4276,7 @@ def props_get(kind, oid):
             keys = ["DWG_ID","DWG_NUM","DWG_NAME","DWG_TITLE1","DWG_TITLE2","DWG_TITLE3","DWG_DESC",
                     "CURR_REV_NUM","DWG_TYPE_NAME","CHG_STATUS","CHG_DATE","UNIT_ID","DWG_TYPE_ID","BMP_FILE_NAME","USER_NAME"]
             f = {k: clean_val(v) for k, v in zip(keys, r[0])}
-        return render_tpl(PROPS_DRAWING_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_DRAWING_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           drawing_types=ensure_option_present(get_ref_options("drawing_type"), f.get("DWG_TYPE_ID"), f.get("DWG_TYPE_NAME")))
 
     elif kind == "hookup":
@@ -4214,7 +4291,7 @@ def props_get(kind, oid):
             keys = ["HU_ID","HU_NAME","HU_DESC","HU_TYPE_NAME","DWG_NAME","HU_FILE_NAME","HU_BLOCK_NAME",
                     "NON_TAG_CONNECTED","GEN_TOTAL_SHEETS","CHG_STATUS","CHG_DATE","HU_TYPE_ID","DWG_ID","USER_NAME"]
             f = {k: clean_val(v) for k, v in zip(keys, r[0])}
-        return render_tpl(PROPS_HOOKUP_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_HOOKUP_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           hookup_types=ensure_option_present(get_ref_options("hookup_type"), f.get("HU_TYPE_ID"), f.get("HU_TYPE_NAME")),
                           drawings=ensure_option_present(get_ref_options("drawings"), f.get("DWG_ID"), f.get("DWG_NAME")))
 
@@ -4231,7 +4308,7 @@ def props_get(kind, oid):
                     "REDUNDANT_FLG","ENABLE_CASCADE_PORT_FLG","DWG_NAME","CHG_STATUS","CHG_DATE","UNIT_ID",
                     "CONTROLLER_TYPE_ID","DWG_ID","USER_NAME"]
             f = {k: clean_val(v) for k, v in zip(keys, r[0])}
-        return render_tpl(PROPS_CONTROLLER_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_CONTROLLER_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           controller_types=ensure_option_present(get_ref_options("controller_type"), f.get("CONTROLLER_TYPE_ID"), f.get("CONTROLLER_TYPE_NAME")),
                           drawings=ensure_option_present(get_ref_options("drawings"), f.get("DWG_ID"), f.get("DWG_NAME")))
 
@@ -4251,12 +4328,68 @@ def props_get(kind, oid):
                     "PIPE_CLASS_NAME","PIPE_MATERIAL","ANSI_DIN","LINE_INTERNAL_DIA","PRESS_RTG","TEMPERATURE_RTG",
                     "STREAM_NUM","DWG_NAME","CHG_STATUS","CHG_DATE","UNIT_ID","LINE_TYPE_ID","PIPE_CLASS_ID","DWG_ID"]
             f = {k: clean_val(v) for k, v in zip(keys, r[0])}
-        return render_tpl(PROPS_LINE_HTML, oid=oid, f=f, admin=False, domain=DOMAIN, saved=False, err="",
+        return render_tpl(PROPS_LINE_HTML, oid=oid, f=f, admin=admin, domain=DOMAIN, saved=False, err="",
                           line_types=ensure_option_present(get_ref_options("line_type"), f.get("LINE_TYPE_ID"), f.get("LINE_TYPE_NAME")),
                           pipe_classes=ensure_option_present(get_ref_options("pipe_class"), f.get("PIPE_CLASS_ID"), f.get("PIPE_CLASS_NAME")),
                           drawings=ensure_option_present(get_ref_options("drawings"), f.get("DWG_ID"), f.get("DWG_NAME")))
 
+    schema_map = {
+        "calc": "IntrinsicSafeCalcTypical",
+        "binder": "Binder Package",
+        "calib": "CalibrationResult",
+        "maint": "MaintenanceEventActivities",
+        "ddp": "Dimensional Data",
+    }
+    schema_name = schema_map.get(kind, kind)
+    item_schema = _get_item_props_schema(schema_name)
+    if item_schema:
+        props_list = item_schema.get("properties") or []
+        rows_html = "".join(
+            f"<tr><td>{p.get('display','')}</td><td style='color:#555;'>{p.get('col','')}</td><td style='color:#777;'>{p.get('attr_id','')}</td></tr>"
+            for p in props_list[:200]
+        )
+        return (
+            '<div class="dlgwrap" onclick="if(event.target===this)closeDlg()">'
+            '<div class="dlg" style="width:620px;max-width:95vw;">'
+            f'<div class="dt"><span>{item_schema.get("name", kind)} Properties (#{oid})</span>'
+            '<span class="x" onclick="closeDlg()">&#10005;</span></div>'
+            '<div style="padding:10px;max-height:65vh;overflow:auto;">'
+            f'<div style="font-size:11px;margin-bottom:6px;color:#0A246A;"><b>{item_schema.get("name","")}</b> — {len(props_list)} SPI UI attributes</div>'
+            '<table class="g"><thead><tr><th>Display Label</th><th>Column</th><th>Attr ID</th></tr></thead>'
+            f'<tbody>{rows_html}</tbody></table></div>'
+            '<div style="padding:6px 10px;text-align:right;border-top:1px solid #ACA899;">'
+            '<button type="button" class="tbtn" onclick="closeDlg()">Close</button></div></div></div>'
+        )
+
     return "Unknown object", 404
+
+_ITEM_PROPS_CACHE = None
+
+def _load_item_props_ui():
+    global _ITEM_PROPS_CACHE
+    if _ITEM_PROPS_CACHE is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spi_item_properties_ui.json")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as fh:
+                _ITEM_PROPS_CACHE = json.load(fh)
+        else:
+            _ITEM_PROPS_CACHE = {"types": []}
+    return _ITEM_PROPS_CACHE
+
+def _get_item_props_schema(name):
+    data = _load_item_props_ui()
+    nl = (name or "").strip().lower()
+    for t in data.get("types", []):
+        if (t.get("name") or "").strip().lower() == nl:
+            return t
+    return None
+
+@app.get("/api/item_props_schema/<name>")
+def api_item_props_schema(name):
+    t = _get_item_props_schema(name)
+    if not t:
+        return jsonify({"error": f"Item type not found: {name}", "available": [x.get("name") for x in _load_item_props_ui().get("types", [])]}), 404
+    return jsonify(t)
 
 @app.post("/props/<kind>/<int:oid>")
 def props_save(kind, oid):
@@ -5829,12 +5962,20 @@ ADMIN_WRITE = {
                       ("SYSTEM_ADMIN_FLG", "System Administrator", "c"), ("INTOOLS_USER_NOTE", "Note", "a")]}},
     "sys_projects": {"schema": "SPI_DBAMN", "table": "PROJECT", "pk": ["PROJ_ID"],
                      "cols": [("PROJ_NAME", "Domain Name", "s", 1), ("PROJ_DESC", "Description", "s", 2),
-                              ("PROJ_LOG_NAME", "DB Schema/Login", "s", 3)]},
+                              ("PROJ_LOG_NAME", "DB Schema/Login", "s", 3)],
+                     "ui": {"title": "Domains & Projects", "f": [
+                         ("PROJ_NAME", "Domain Name", "t"), ("PROJ_DESC", "Description", "t"),
+                         ("PROJ_LOG_NAME", "DB Schema / Login", "t")]}},
     "sys_site": {"schema": "SPI_DBAMN", "table": "ADMIN_SITE", "pk": ["ADMIN_SITE_ID"],
                  "cols": [("SERVERNAME", "Server", "s", 1), ("DATABASE_NAME", "Database", "s", 2),
-                          ("SYS_ADMIN_LOGIN_NAME", "Sys Admin Login", "s", 5)]},
+                          ("SYS_ADMIN_LOGIN_NAME", "Sys Admin Login", "s", 5)],
+                 "ui": {"title": "Administration Site", "f": [
+                     ("SERVERNAME", "Server", "t"), ("DATABASE_NAME", "Database", "t"),
+                     ("SYS_ADMIN_LOGIN_NAME", "System Admin Login", "t")]}},
     "sys_workstations": {"schema": "SPI_DBAMN", "table": "WORKSTATION", "pk": ["CONNECT_ID"],
-                         "cols": [("USER_NAME", "User", "s", 2), ("WORKSTATION_STATUS", "Status", "s", 3)]},
+                         "cols": [("USER_NAME", "User", "s", 2), ("WORKSTATION_STATUS", "Status", "s", 3)],
+                         "ui": {"title": "Workstation", "f": [
+                             ("USER_NAME", "User", "t"), ("WORKSTATION_STATUS", "Status", "t")]}},
     "sys_departments": {"schema": "SPI_DBAMN", "table": "DEPARTMENT", "pk": ["DEPARTMENT_ID"],
                         "cols": [("DEPARTMENT_NAME", "Name", "s", 1), ("DEPARTMENT_DESC", "Description", "s", 2),
                                  ("NOTE1", "Note", "s", -1)],
@@ -5843,16 +5984,28 @@ ADMIN_WRITE = {
                             ("NOTE1", "Note", "a")]}},
     "sys_clients": {"schema": "SPI_DBAMN", "table": "CLIENT", "pk": ["CLIENT_ID"],
                     "cols": [("CLIENT_NAME", "Name", "s", 1), ("CITY", "City", "s", 2),
-                             ("COUNTRY", "Country", "s", 3), ("EMAIL_NUM", "Email", "s", 4)]},
+                             ("COUNTRY", "Country", "s", 3), ("EMAIL_NUM", "Email", "s", 4)],
+                    "ui": {"title": "Client", "f": [
+                        ("CLIENT_NAME", "Client Name", "t"), ("CITY", "City", "t"),
+                        ("COUNTRY", "Country", "t"), ("EMAIL_NUM", "Email", "t")]}},
     "sys_contractors": {"schema": "SPI_DBAMN", "table": "CONTRACTOR_ADMIN", "pk": ["CONTRACTOR_ID"],
                         "cols": [("CONTRACTOR_NAME", "Name", "s", 1), ("CITY", "City", "s", 2),
-                                 ("COUNTRY", "Country", "s", 3), ("EMAIL_NUM", "Email", "s", 4)]},
+                                 ("COUNTRY", "Country", "s", 3), ("EMAIL_NUM", "Email", "s", 4)],
+                        "ui": {"title": "Contractor", "f": [
+                            ("CONTRACTOR_NAME", "Contractor Name", "t"), ("CITY", "City", "t"),
+                            ("COUNTRY", "Country", "t"), ("EMAIL_NUM", "Email", "t")]}},
     "sys_license": {"schema": "SPI_DBAMN", "table": "LICENSE", "pk": ["SOFTWARE_ID"],
                     "cols": [("SERIAL_NUM", "Serial", "s", 1), ("CUSTOMER_NAME", "Customer", "s", 2),
-                             ("LICENSE_TYPE", "Type", "s", 3)]},
+                             ("LICENSE_TYPE", "Type", "s", 3)],
+                    "ui": {"title": "License", "f": [
+                        ("SERIAL_NUM", "Serial Number", "t"), ("CUSTOMER_NAME", "Customer Name", "t"),
+                        ("LICENSE_TYPE", "License Type", "t")]}},
     "sys_modules": {"schema": "SPI_DBAMN", "table": "MODULE_LICENSE", "pk": ["MODULE_ID"],
                     "cols": [("MODULE_NAME", "Module", "s", 1), ("MODULE_DESC", "Description", "s", 2),
-                             ("MODULE_ACTIVITY_SWITCH", "Active (Y/N)", "s", 3)]},
+                             ("MODULE_ACTIVITY_SWITCH", "Active (Y/N)", "s", 3)],
+                    "ui": {"title": "Module License", "f": [
+                        ("MODULE_NAME", "Module", "t"), ("MODULE_DESC", "Description", "t"),
+                        ("MODULE_ACTIVITY_SWITCH", "Active", "c")]}},
     "dom_groups": {"schema": DOMAIN, "table": "USER_GROUP", "pk": ["GROUP_ID"],
                    "cols": [("USER_GROUP_NAME", "Group Name", "s", 1), ("GROUP_LEVEL", "Level", "n", 2),
                             ("GROUP_NOTE", "Notes", "s", 3), ("GROUP_DESC", "Description", "s", -1)],
@@ -5860,10 +6013,14 @@ ADMIN_WRITE = {
                        ("USER_GROUP_NAME", "Group", "t"), ("GROUP_DESC", "Description", "t"),
                        ("GROUP_NOTE", "Note", "a")]}},
     "dom_udt": {"schema": DOMAIN, "table": "UDT_SUPPORT1", "pk": ["UDT_SUPPORT_ID"],
-                "cols": [("NAME", "Name", "s", 1), ("DESCRIPTION", "Description", "s", 2)]},
+                "cols": [("NAME", "Name", "s", 1), ("DESCRIPTION", "Description", "s", 2)],
+                "ui": {"title": "User-Defined Table (UDT)", "f": [
+                    ("NAME", "Name", "t"), ("DESCRIPTION", "Description", "a")]}},
     # Domain Administration (File > Domain Definition / Activities)
     "dom_users": {"schema": DOMAIN, "table": "PROJECT_USER", "pk": ["USER_ID"], "pkIdx": 0,
-                  "cols": [("PROJECT_ADMIN_FLG", "Project Admin (Y/N)", "s", 3)]},
+                  "cols": [("PROJECT_ADMIN_FLG", "Project Admin (Y/N)", "s", 3)],
+                  "ui": {"title": "Domain Administrator", "f": [
+                      ("PROJECT_ADMIN_FLG", "Domain Administrator", "c")]}},
     "dom_access": {"schema": DOMAIN, "table": "GROUP_PRIVILEGY", "pk": ["GROUP_ID", "ENTITY_ID", "PPAU_ID"],
                    "pkIdx": [0, 7, 3],
                    "cols": [("PRIVILEGY", "Privilege (0=Denied,1=View,2=Modify,3=Full)", "n", 6)],
@@ -6080,6 +6237,10 @@ def api_admin_data():
         elif mode == "dom_udf":
             rows = q(f"SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER = '{DOMAIN}' AND TABLE_NAME = 'UDF_COMPONENT' AND COLUMN_NAME LIKE 'UDF!_%' ESCAPE '!' ORDER BY COLUMN_NAME")
             return jsonify({"title": f"UDF Component fields ({DOMAIN}.UDF_COMPONENT)", "headers": ["UDF Column"], "rows": rows or []})
+        elif mode == "dom_naming":
+            rows = q("SELECT PROJ_NAME, NVL(TAG_CONV_FLG, '-'), NVL(WIRE_TAG_FLG, '-'), NVL(LOOP_CONV_FLG, '-'), NVL(LINE_CONV_FLG, '-') FROM <DOMAIN>.PROJECT_INFO WHERE ROWNUM <= 20")
+            headers = ["Domain", "Tag Convention", "Wire Tag Convention", "Loop Convention", "Line Convention"]
+            return jsonify({"title": f"Naming Conventions ({DOMAIN}.PROJECT_INFO)", "headers": headers, "rows": rows or []})
         elif mode == "dom_audit":
             # DATE_TIME is CHAR (pre-formatted), not DATE — never TO_CHAR it.
             rows = q("SELECT RTRIM(TABLE_NAME), RTRIM(COL_NAME), NVL(OLD_VALUE, '-'), NVL(NEW_VALUE, '-'), NVL(USER_NAME, '-'), RTRIM(DATE_TIME) FROM <DOMAIN>.CHANGES_LOG ORDER BY DATE_TIME DESC, SEQ_NUM DESC")
@@ -6324,6 +6485,10 @@ table.g tr.sel td{background:#0A246A;color:#fff}
 .statusbar{background:#ECE9D8;border-top:1px solid #919B9C;display:flex;font-size:11px}
 .statusbar div{border-right:1px solid #919B9C;padding:2px 8px}
 .statusbar div:last-child{border-right:none;margin-left:auto;font-weight:bold;color:#0A246A}
+@media print{
+  .menubar,.toolbar,#leftdock,#resizer-left,#rightdock,#resizer-right,.statusbar,.ws-tabs,.mob-drawer,.mobile-backdrop{display:none!important}
+  body,.workspace,#main{height:auto!important;overflow:visible!important;width:100%!important;position:static!important;background:#fff!important;color:#000!important}
+}
 .dlgwrap{position:fixed;inset:0;background:rgba(0,0,0,.25);z-index:200;display:flex;
          align-items:flex-start;justify-content:center;padding-top:40px;pointer-events:none}
 .dlg{background:#ECE9D8;border:2px outset #ECE9D8;box-shadow:3px 3px 14px rgba(0,0,0,.5);
@@ -7477,7 +7642,7 @@ function renderMermaidNodes(root){
     <div class="ddsep"></div>
     <div class="ddhead">Report Type</div>
     <div id="file-report-items"></div>
-    <div onclick="msg('Print not configured')">Print</div>
+    <div onclick="printActiveWorkspace()">Print...</div>
     {% if sys_admin or proj_admin %}
     <div class="ddsep"></div>
     <div class="ddhead" onclick="tgAdmFile()">&#9881;&#128100; Administration</div>
@@ -7504,6 +7669,7 @@ function renderMermaidNodes(root){
     <div onclick="openAdminModal('dom_hierarchy')">Plant Hierarchy...</div>
     <div onclick="openAdminModal('dom_udt')">User-Defined Tables (UDT)...</div>
     <div onclick="openAdminModal('dom_udf')">User-Defined Fields (UDF)...</div>
+    <div onclick="openAdminModal('dom_naming')">Naming Conventions...</div>
     <div onclick="openAdminModal('dom_audit')">Audit Trail</div>
     <div onclick="openAdminModal('staging_pending')">Staging Proposals</div>
     <div onclick="openAdminModal('staging_audit')">Staging &amp; Audit Log</div>
@@ -7524,13 +7690,13 @@ function renderMermaidNodes(root){
       <div onclick="openGrid('spec_plant')">{{ ic('spec') }}Specification</div>
       <div onclick="openGrid('cables_unit')">{{ ic('wiring') }}Wiring</div>
       <div onclick="openGrid('process_plant')">{{ ic('process') }}Process Data</div>
-      <div class="dis">{{ ic('calc') }}Calculation</div>
+      <div onclick="openGrid('calc_plant')">{{ ic('calc') }}Calculation</div>
       <div onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Drawings</div>
       <div onclick="openGrid('hookups_plant')">{{ ic('hookup') }}Hook-Ups</div>
-      <div class="dis">{{ ic('binder') }}Document Binder</div>
-      <div class="dis">{{ ic('calib') }}Calibration</div>
-      <div class="dis">{{ ic('maint') }}Maintenance</div>
-      <div class="dis">{{ ic('ddp') }}DDP</div>
+      <div onclick="openGrid('binder_plant')">{{ ic('binder') }}Document Binder</div>
+      <div onclick="openGrid('calib_plant')">{{ ic('calib') }}Calibration</div>
+      <div onclick="openGrid('maint_plant')">{{ ic('maint') }}Maintenance</div>
+      <div onclick="openGrid('ddp_plant')">{{ ic('ddp') }}DDP</div>
     </div></div>
     <div class="menuitem">SmartAI<div class="dd">
       <div onclick="tgChat(true)">&#129302; AI Chat Assistant</div>
@@ -7556,22 +7722,24 @@ function renderMermaidNodes(root){
   </div>
 
 <div class="toolbar">
+  <button class="tbtn" onclick="tgPane('leftdock')" title="Open Domain Explorer">{{ ic('open_lower') }}Open</button>
   <button class="tbtn" onclick="closeWorkspace()" title="Clear Workspace">{{ ic('close') }}Close</button>
-  <button class="tbtn" onclick="clearUnit()">{{ ic('open_lower') }}Open lower...</button>
+  <button class="tbtn" onclick="clearUnit()">{{ ic('open_lower') }}Open lowe...</button>
   <div class="sep"></div>
-  <button class="tbtn" onclick="openGrid('ede')">{{ ic('ede') }}EDE</button>
-  <button class="tbtn" onclick="openGrid('tags')">{{ ic('index') }}Index</button>
-  <button class="tbtn" onclick="openGrid('spec_plant')">{{ ic('spec') }}Specificati...</button>
-  <button class="tbtn" onclick="openGrid('cables_unit')">{{ ic('wiring') }}Wiring</button>
-  <button class="tbtn" onclick="openGrid('process_plant')">{{ ic('process') }}Process Da...</button>
-  <button class="tbtn" disabled>{{ ic('calc') }}Calculation</button>
-  <button class="tbtn" onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Dwgs</button>
+  <button class="tbtn" onclick="openGrid('calc_plant')">{{ ic('calc') }}Calculation</button>
+  <button class="tbtn" onclick="openGrid('calib_plant')">{{ ic('calib') }}Calibration</button>
+  <button class="tbtn" onclick="openGrid('ddp_plant')">{{ ic('ddp') }}DDP</button>
   <button class="tbtn" onclick="openGrid('hookups_plant')">{{ ic('hookup') }}Hook-Ups</button>
-  <button class="tbtn" disabled>{{ ic('binder') }}Document ...</button>
-  <button class="tbtn" disabled>{{ ic('calib') }}Calibration</button>
-  <button class="tbtn" disabled>{{ ic('maint') }}Maintenance</button>
-  <button class="tbtn" disabled>{{ ic('ddp') }}DDP</button>
+  <button class="tbtn" onclick="openGrid('tags')">{{ ic('index') }}Index</button>
+  <button class="tbtn" onclick="openGrid('ede')">{{ ic('ede') }}EDE</button>
+  <button class="tbtn" onclick="openGrid('spec_plant')">{{ ic('spec') }}Specificati...</button>
+  <button class="tbtn" onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Dwgs</button>
+  <button class="tbtn" onclick="openGrid('maint_plant')">{{ ic('maint') }}Maintenance</button>
+  <button class="tbtn" onclick="openGrid('process_plant')">{{ ic('process') }}Process Da...</button>
+  <button class="tbtn" onclick="openGrid('binder_plant')">{{ ic('binder') }}Document ...</button>
+  <button class="tbtn" onclick="openGrid('cables_unit')">{{ ic('wiring') }}Wiring</button>
   <div class="sep"></div>
+  <button class="tbtn" onclick="msg('SmartAI web mirror - SSOT CLIENT/LNG')">{{ ic('help') }}Help</button>
 </div>
 
 <div id="mobile-backdrop" class="mobile-backdrop" onclick="closeMobileDrawers()"></div>
@@ -7593,7 +7761,7 @@ function renderMermaidNodes(root){
     <div class="mob-sec">
       <div class="mob-sec-head">File</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);clearUnit();">{{ ic('open_lower') }} Open Lower Level...</div>
-      <div class="mob-item" onclick="tgMobileMainMenu(false);msg('Print not configured')">&#128438; Print</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);printActiveWorkspace()">&#128438; Print...</div>
     </div>
     {% if sys_admin or proj_admin %}
     <div class="mob-sec">
@@ -7620,6 +7788,7 @@ function renderMermaidNodes(root){
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_hierarchy')">Plant Hierarchy...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udt')">User-Defined Tables (UDT)...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udf')">User-Defined Fields (UDF)...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_naming')">Naming Conventions...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_audit')">Audit Trail</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('staging_pending')">Staging Proposals</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('staging_audit')">Staging &amp; Audit Log</div>
@@ -7638,13 +7807,13 @@ function renderMermaidNodes(root){
       <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('tags')">{{ ic('index') }} Instrument Index</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('spec_plant')">{{ ic('spec') }} Specification</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('process_plant')">{{ ic('process') }} Process Data</div>
-      <div class="mob-item dis">{{ ic('calc') }} Calculation</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('calc_plant')">{{ ic('calc') }} Calculation</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('drawings_plant')">{{ ic('loop') }} Loop Drawings</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('hookups_plant')">{{ ic('hookup') }} Hook-Ups</div>
-      <div class="mob-item dis">{{ ic('binder') }} Document Binder</div>
-      <div class="mob-item dis">{{ ic('calib') }} Calibration</div>
-      <div class="mob-item dis">{{ ic('maint') }} Maintenance</div>
-      <div class="mob-item dis">{{ ic('ddp') }} DDP</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('binder_plant')">{{ ic('binder') }} Document Binder</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('calib_plant')">{{ ic('calib') }} Calibration</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('maint_plant')">{{ ic('maint') }} Maintenance</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openGrid('ddp_plant')">{{ ic('ddp') }} DDP</div>
     </div>
     <div class="mob-sec">
       <div class="mob-sec-head">SmartAI</div>
@@ -7817,6 +7986,10 @@ function renderMermaidNodes(root){
 
 <script>
 function msg(t){ document.getElementById('stmsg').textContent = t; }
+function printActiveWorkspace(){
+  msg('Printing active workspace...');
+  window.print();
+}
 function tgRow(el){
   var li = el.closest('li');
   if (!li) return;
@@ -8406,131 +8579,6 @@ function appendChatMessage(role, content, attachments, customId, stagingProp){
   renderMermaidNodes(msgDiv);
   c.scrollTop = c.scrollHeight;
   return msgId;
-}
-
-function replyToChat(btn){
-  var node = btn && btn.closest ? btn.closest('.chat-msg') : null;
-  if (!node) return;
-  var id = node.getAttribute('data-id');
-  var m = null;
-  for (var i = 0; i < chatHistory.length; i++) {
-    if (String(chatHistory[i].id) === String(id)) { m = chatHistory[i]; break; }
-  }
-  if (!m || m.role === 'system') return;
-  chatReplyTo = {
-    id: m.id,
-    role: m.role === 'user' ? 'user' : 'assistant',
-    content: String(m.content || '(Lampiran file)')
-  };
-  renderChatReplyChip();
-  var inp = document.getElementById('chat-input');
-  if (inp) inp.focus();
-}
-
-function clearChatReply(){
-  chatReplyTo = null;
-  renderChatReplyChip();
-}
-
-function renderChatReplyChip(){
-  var chip = document.getElementById('chat-reply-chip');
-  if (!chip) return;
-  if (!chatReplyTo) { chip.style.display = 'none'; return; }
-  var label = document.getElementById('chat-reply-label');
-  var txt = document.getElementById('chat-reply-text');
-  if (label) label.textContent = chatReplyTo.role === 'user' ? 'User' : 'SmartAI';
-  if (txt) txt.textContent = String(chatReplyTo.content || '').slice(0, 160);
-  chip.style.display = 'flex';
-}
-
-function confirmStaging(changeId) {
-  var actDiv = document.getElementById('staging-actions-' + changeId);
-  if (actDiv) actDiv.innerHTML = '<span style="font-size:10px;color:#0A246A;font-weight:bold;">⏳ Memproses commit fisik & validasi SSOT...</span>';
-  fetch('/api/staging/commit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ change_id: changeId })
-  })
-  .then(function(r){ return r.json(); })
-  .then(function(data){
-    if (data.error) {
-      if (actDiv) actDiv.innerHTML = '<span style="color:#D83B01;font-weight:bold;font-size:10px;">❌ Commit Gagal: ' + escapeHtml(data.error) + '</span>';
-    } else {
-      if (actDiv) actDiv.innerHTML = '<div style="font-size:11px;font-weight:bold;color:#107C41;">✅ Berhasil Diterapkan ke SSOT SPI (Audit #' + (data.audit_id || data.change_id || changeId) + ')<br><span style="font-size:9px;font-weight:normal;color:#444;">Status terverifikasi terbaca di DELL380/LNG.</span></div>';
-      if (typeof refreshTree === 'function') refreshTree();
-      refreshActiveWorkspaceGrid();
-    }
-  })
-  .catch(function(err){
-    if (actDiv) actDiv.innerHTML = '<span style="color:#D83B01;font-size:10px;">Network Error: ' + escapeHtml(err.message) + '</span>';
-  });
-}
-
-function rejectStaging(changeId) {
-  var actDiv = document.getElementById('staging-actions-' + changeId);
-  if (actDiv) actDiv.innerHTML = '<span style="font-size:10px;color:#888;">Membatalkan usulan...</span>';
-  fetch('/api/staging/reject', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ change_id: changeId, reason: 'Dibatalkan oleh Pengguna' })
-  })
-  .then(function(r){ return r.json(); })
-  .then(function(data){
-    if (actDiv) actDiv.innerHTML = '<span style="font-size:10px;color:#888;font-style:italic;">❌ Usulan perubahan #' + changeId + ' telah dibatalkan.</span>';
-  })
-  .catch(function(err){
-    if (actDiv) actDiv.innerHTML = '<span style="color:#D83B01;font-size:10px;">Error: ' + escapeHtml(err.message) + '</span>';
-  });
-}
-
-function deleteSingleChat(id){
-  var el = document.getElementById('chat-msg-' + id);
-  if (el) el.remove();
-  chatHistory = chatHistory.filter(function(m){ return m.id !== id; });
-  if (chatReplyTo && String(chatReplyTo.id) === String(id)) clearChatReply();
-}
-
-function handleChatFilesSelected(files){
-  if (!files || !files.length) return;
-  for (var i = 0; i < files.length; i++) {
-    (function(f){
-      if (f.size > 20 * 1024 * 1024) {
-        alert('File ' + f.name + ' melebihi batas 20MB.');
-        return;
-      }
-      var reader = new FileReader();
-      reader.onload = function(e){
-        currentChatAttachments.push({
-          id: Date.now() + Math.random(),
-          name: f.name,
-          type: f.type || 'application/octet-stream',
-          size: f.size,
-          data: e.target.result
-        });
-        renderChatAttachmentBar();
-      };
-      reader.readAsDataURL(f);
-    })(files[i]);
-  }
-  var fileInp = document.getElementById('chat-file-input');
-  if (fileInp) fileInp.value = '';
-}
-
-function renderChatAttachmentBar(){
-  var bar = document.getElementById('chat-attachment-bar');
-  if (!bar) return;
-  if (!currentChatAttachments.length) {
-    bar.style.display = 'none';
-    bar.innerHTML = '';
-    return;
-  }
-  bar.style.display = 'flex';
-  bar.innerHTML = '';
-  currentChatAttachments.forEach(function(att, idx){
-    var pill = document.createElement('div');
-    pill.style.cssText = 'display:inline-flex;align-items:center;gap:4px;background:#fff;border:1px solid #70B0FF;padding:2px 6px;border-radius:3px;font-size:10px;color:#001A33;';
-    var icon = '📎';
-    var ext = (att.name || '').split('.').pop().toLowerCase();
     if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].indexOf(ext) > -1) icon = '🖼️';
     else if (['pdf'].indexOf(ext) > -1) icon = '📄';
     else if (['xlsx', 'xls', 'csv'].indexOf(ext) > -1) icon = '📊';
@@ -9120,12 +9168,17 @@ function loadAdminData(mode, groupId, pauId){
       if (tt && d.title) tt.textContent = d.title;
       var tools = document.getElementById('adm-tools');
       if (tools) {
-        tools.innerHTML = meta ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
-          + '<button class="tbtn" onclick="admNew()">New...</button>'
+        var btns = meta ? ('<button class="tbtn" onclick="admNew()">New...</button>'
           + '<button class="tbtn" onclick="admEdit()">Edit...</button>'
-          + '<button class="tbtn" onclick="admDelete()">Delete</button>'
+          + '<button class="tbtn" onclick="admDelete()">Delete</button>') : '';
+        tools.innerHTML = '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">'
+          + btns
           + '<button class="tbtn" onclick="loadAdminData(window.__admMode, &#39;&#39;, &#39;&#39;)">Refresh</button>'
-          + '<span style="color:#666;font-size:10px;align-self:center;">Select a row, then Edit / Delete.</span></div>' : '';
+          + '<button class="tbtn" onclick="window.open(&#39;/api/admin/export?mode=&#39;+encodeURIComponent(window.__admMode),&#39;_blank&#39;)">Export CSV</button>'
+          + '<input id="adm-search" placeholder="Search..." oninput="filterAdmRows(this.value)" style="padding:2px 6px;border:1px solid #999;font-size:11px;width:180px;">'
+          + '<span id="adm-count" style="color:#666;font-size:10px;">' + rows.length + ' item(s)</span>'
+          + (meta ? '<span style="color:#666;font-size:10px;">· Select a row, then Edit / Delete.</span>' : '')
+          + '</div>';
       }
       var note = document.getElementById('adm-req-note');
       if (note) {
@@ -9161,6 +9214,16 @@ function loadAdminData(mode, groupId, pauId){
     .catch(function(e){ body.innerHTML = '<div style="color:#C00;padding:10px;">Error: ' + e.message + '</div>'; });
 }
 function escAdm(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function filterAdmRows(q){
+  var ql = String(q||'').toLowerCase(), vis = 0;
+  document.querySelectorAll('#adm-body tbody tr').forEach(function(tr){
+    var match = !ql || tr.textContent.toLowerCase().indexOf(ql) >= 0;
+    tr.style.display = match ? '' : 'none';
+    if (match) vis++;
+  });
+  var cnt = document.getElementById('adm-count');
+  if (cnt) cnt.textContent = vis + ' item(s)';
+}
 
 function tgAdmFileM(){
   var s=document.getElementById('adm-msub'); if(!s) return;
@@ -9560,6 +9623,11 @@ var KIND_META = {
   'lines_plant': { title: 'Lines', icon: 'k_folder' },
   'fieldbus_plant': { title: 'Fieldbus Segments', icon: 'k_folder' },
   'hookups_plant': { title: 'Hook-Ups', icon: 'k_folder' },
+  'calc_plant': { title: 'Calculation', icon: 'k_calc' },
+  'binder_plant': { title: 'Document Binder', icon: 'k_binder' },
+  'calib_plant': { title: 'Calibration', icon: 'k_calib' },
+  'maint_plant': { title: 'Maintenance', icon: 'k_maint' },
+  'ddp_plant': { title: 'DDP', icon: 'k_ddp' },
   'pids_plant': { title: 'P&IDs', icon: 'k_folder' },
   'controllers_plant': { title: 'Controllers', icon: 'k_folder' },
   'dwg_blocks_plant': { title: 'Drawing Block Types', icon: 'k_folder' },
