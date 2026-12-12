@@ -648,7 +648,7 @@ def login_post():
         session["domain"] = "TLNG"
     else:
         session["domain"] = ENV.get("SPI_DOMAIN", "LNG")
-    u = cs((request.form.get("username") or request.form.get("user") or "").strip())
+    u = cs((request.form.get("username") or request.form.get("user") or "").strip()).upper()
     p = cs(request.form.get("password") or request.form.get("pass") or "")
     err = None
     if not u or not p:
@@ -7386,7 +7386,7 @@ input,select{flex:1;font-size:11px;padding:3px 5px;border:1px solid #7F9DB9;back
       <form method="post" action="/login">
         <div class="row"><span>Server:</span><select name="server" onchange="location.href='/login?server='+this.value">{% for v,n in servers %}<option value="{{ v }}" {{ 'selected' if v==server }}>{{ n }}</option>{% endfor %}</select></div>
         <div class="row"><span>Database:</span><select name="database" onchange="location.href='/login?server={{ server }}&database='+this.value">{% for d in databases %}<option value="{{ d }}" {{ 'selected' if d==database }}>{{ d }}</option>{% endfor %}</select></div>
-        <div class="row"><span>User:</span><input id="login-user" name="username" autofocus autocomplete="username" value="VIEWER" oninput="var p=document.getElementById('login-pass');if(this.value.trim().toUpperCase()==='VIEWER'){if(!p.value)p.value='123';}else if(p.value==='123')p.value='';"></div>
+        <div class="row"><span>User:</span><input id="login-user" name="username" autofocus autocomplete="username" value="VIEWER" style="text-transform:uppercase" oninput="this.value=this.value.toUpperCase();var p=document.getElementById('login-pass');if(this.value.trim()==='VIEWER'){if(!p.value)p.value='123';}else if(p.value==='123')p.value='';"></div>
         <div class="row"><span>Password:</span><input id="login-pass" type="password" name="password" autocomplete="current-password" value="123"></div>
         {% if err %}<div class="err">{{ err }}</div>{% endif %}
         <div class="btns">
