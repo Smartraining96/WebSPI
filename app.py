@@ -2262,7 +2262,7 @@ def _tree_child_items_html(kind, unit, plant, item_id=None):
         if kind == 'panels_dcs':
             return "\n".join(item(r[0], r[1], 'panel_racks', ICONS['dcs']) for r in rs) or empty()
         if kind == 'panels_cab':
-            return "\n".join(item(r[0], r[1], 'rack_slots', '&#128193;') for r in rs) or empty()
+            return "\n".join(item(r[0], r[1], 'panel_strips', ICONS['cabinet']) for r in rs) or empty()
         return "\n".join(item(r[0], r[1], _pchild(r[0]), _pic) for r in rs) or empty()
     if kind == 'panel_racks':
         rs = rows(f"SELECT r.RACK_ID, RTRIM(NVL(r.CABINET_RACK_NAME,' ')) FROM <DOMAIN>.CABINET_RACK r WHERE r.PANEL_ID={_iid(item_id)} AND NVL(RTRIM(r.CABINET_RACK_NAME),' ') <> ' ' ORDER BY r.RACK_SEQ, r.RACK_ID")
@@ -2311,6 +2311,23 @@ def _tree_child_items_html(kind, unit, plant, item_id=None):
         _pid = _iid(item_id)
         _cat = (rows(f"SELECT PANEL_CATEGORY_ID FROM <DOMAIN>.PANEL WHERE PANEL_ID={_pid}") or [[None]])[0][0]
         _sic = ICONS['strip_h'] if _cat == 1 else ICONS['strip']
+        # Cabinet direct relationship: slot -> wiring equipment (APPARATUS cat 2) -> strips below it only.
+        # Junction boxes / marshalling racks keep the older apparatus + orphan-strip logic.
+        if _cat == 3:
+            _aps = rows(f"SELECT DISTINCT a.APPAR_ID, RTRIM(a.APPAR_NAME) FROM <DOMAIN>.APPARATUS a "
+                        f"JOIN <DOMAIN>.PANEL_STRIP s ON s.APPAR_ID=a.APPAR_ID "
+                        f"WHERE a.PANEL_ID={_pid} AND a.APPAR_CAT_ID=2 AND NVL(RTRIM(a.APPAR_NAME),' ') <> ' ' "
+                        f"ORDER BY a.APPAR_ID")
+            _out = [item(r[0], r[1], 'apparatus_strips', ICONS['wiring_equip']) for r in _aps]
+            _own = ",".join(str(r[0]) for r in _aps)
+            _orph = (f"SELECT s.STRIP_ID, RTRIM(s.STRIP_NAME) FROM <DOMAIN>.PANEL_STRIP s "
+                     f"WHERE s.PANEL_ID={_pid} AND NVL(RTRIM(s.STRIP_NAME),' ') <> ' ' "
+                     f"AND (s.APPAR_ID IS NULL OR s.APPAR_ID NOT IN ({_own or '0'})) "
+                     f"ORDER BY s.PANEL_STRIP_SEQ, s.STRIP_ID") if _own else (f"SELECT s.STRIP_ID, RTRIM(s.STRIP_NAME) FROM <DOMAIN>.PANEL_STRIP s "
+                     f"WHERE s.PANEL_ID={_pid} AND NVL(RTRIM(s.STRIP_NAME),' ') <> ' ' "
+                     f"ORDER BY s.PANEL_STRIP_SEQ, s.STRIP_ID")
+            _out += [item(r[0], r[1], 'strip_channels', _sic) for r in rows(_orph)]
+            return "\n".join(_out) or empty()
         # Wiring equipment (APPARATUS cat 2) owning strips on this panel.
         # TBRL-* is wiring equipment, NOT a terminal -> chip icon, own subtree.
         _aps = rows(f"SELECT DISTINCT a.APPAR_ID, RTRIM(a.APPAR_NAME) FROM <DOMAIN>.APPARATUS a "
