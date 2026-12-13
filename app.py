@@ -3673,16 +3673,15 @@ GRID_DEFS["calc_plant"] = {
 }
 GRID_DEFS["binder_plant"] = {
     "title": "Document Binder",
-    "sql": """SELECT b.BINDER_PKG_ID, RTRIM(b.PKG_NAME) AS [Binder Package],
-                     RTRIM(NVL(b.PKG_DESC, '')) AS [Description],
-                     RTRIM(NVL(b.BINDER_TYPE_FLG, '')) AS [Type],
-                     RTRIM(NVL(b.REQ_NO, '')) AS [Requisition No],
-                     RTRIM(NVL(b.SPEC_CMPNT_PO_NO, '')) AS [PO Number]
-              FROM <DOMAIN>.BINDER_PACKAGE b
-              WHERE b.BINDER_PKG_ID > 0""",
-    "cols": ["BINDER_PKG_ID", "Binder Package", "Description", "Type", "Requisition No", "PO Number"],
-    "unit_col": None,
-    "order": "b.PKG_NAME",
+    "sql": """SELECT pd.PKG_DOC_ID, RTRIM(NVL(pd.DOCUMENT_NAME, '')) AS [Document Name],
+                     RTRIM(NVL(pd.DOCUMENT_DESCRIPTION, '')) AS [Description],
+                     RTRIM(NVL(pd.DOCUMENT_PATH, '')) AS [Path],
+                     RTRIM(NVL(pd.USER_NAME, '')) AS [User]
+              FROM <DOMAIN>.PACKAGE_DOCUMENTS pd
+              WHERE pd.PKG_DOC_ID > 0""",
+    "cols": ["PKG_DOC_ID", "Document Name", "Description", "Path", "User"],
+    "unit_col": "pd.UNIT_ID",
+    "order": "pd.DOCUMENT_NAME",
     "props": None
 }
 GRID_DEFS["calib_plant"] = {
@@ -3699,16 +3698,16 @@ GRID_DEFS["calib_plant"] = {
 }
 GRID_DEFS["maint_plant"] = {
     "title": "Maintenance",
-    "sql": """SELECT pm.WA_ID, RTRIM(NVL(pm.WA_NO, '')) AS [Work Activity No],
-                     RTRIM(NVL(c.CMPNT_NAME, '')) AS [Tag Number],
-                     RTRIM(NVL(pm.WA_WORK_PM_FLG, '')) AS [PM Flag],
+    "sql": """SELECT pm.PM_ID, RTRIM(NVL(pm.WA_NO, '')) AS [Work Activity No],
+                     RTRIM(NVL(pm.WA_TITLE, '')) AS [Title],
+                     RTRIM(NVL(pm.WA_INTERVAL, '')) AS [Interval],
+                     RTRIM(NVL(pm.WA_FREQUENCY, '')) AS [Frequency],
                      RTRIM(NVL(pm.WA_CALIB_REQUIRED_FLG, '')) AS [Calib Required],
                      RTRIM(NVL(pm.USER_NAME, '')) AS [User]
               FROM <DOMAIN>.PREVENTIVE_MAINTENANCE pm
-              LEFT JOIN <DOMAIN>.COMPONENT c ON pm.CMPNT_ID=c.CMPNT_ID
-              WHERE 1=1""",
-    "cols": ["WA_ID", "Work Activity No", "Tag Number", "PM Flag", "Calib Required", "User"],
-    "unit_col": "c.UNIT_ID",
+              WHERE pm.PM_ID > 0""",
+    "cols": ["PM_ID", "Work Activity No", "Title", "Interval", "Frequency", "Calib Required", "User"],
+    "unit_col": "pm.UNIT_ID",
     "order": "pm.WA_NO",
     "props": None
 }
@@ -8579,6 +8578,23 @@ function appendChatMessage(role, content, attachments, customId, stagingProp){
   renderMermaidNodes(msgDiv);
   c.scrollTop = c.scrollHeight;
   return msgId;
+}
+
+function renderChatAttachmentBar(){
+  var bar = document.getElementById('chat-attachment-bar');
+  if (!bar) return;
+  if (!currentChatAttachments.length) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    return;
+  }
+  bar.style.display = 'flex';
+  bar.innerHTML = '';
+  currentChatAttachments.forEach(function(att, idx){
+    var pill = document.createElement('div');
+    pill.style.cssText = 'display:inline-flex;align-items:center;gap:4px;background:#fff;border:1px solid #70B0FF;padding:2px 6px;border-radius:3px;font-size:10px;color:#001A33;';
+    var icon = '📎';
+    var ext = (att.name || '').split('.').pop().toLowerCase();
     if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].indexOf(ext) > -1) icon = '🖼️';
     else if (['pdf'].indexOf(ext) > -1) icon = '📄';
     else if (['xlsx', 'xls', 'csv'].indexOf(ext) > -1) icon = '📊';
