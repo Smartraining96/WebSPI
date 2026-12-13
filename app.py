@@ -10844,7 +10844,7 @@ function ctxOpen(){
     pids_unit:'pids_unit'};
   var k=map[t.kind]||t.kind;
   if(k.indexOf('folder_')===0) k=k.slice(7);
-  window.location.href='/grid?kind='+encodeURIComponent(k);
+  openGrid(k, '', t.name || null);
 }
 function ctxCopy(){
   var t=ctxTarget(); if(!t) return; hideCtx();
@@ -10965,17 +10965,77 @@ function reportScopeFromCtx(t, kind){
   var v=(f==='unit_num' && m) ? m[1] : n;
   return {filters:[{f:f,op:'eq',v:[v]}],mode:'all'};
 }
+function openNewItemDialog(itemLabel, t){
+  var cleanLabel = String(itemLabel || 'Item').replace(/\.\.\.$/, '');
+  if (/^(Area|Unit)$/i.test(cleanLabel)) { openAdminModal('dom_hierarchy'); return; }
+  var slot = document.getElementById('dlgslot');
+  if (!slot) return;
+  var unitId = (window._curUnitId || (t && t.fs) || '');
+  slot.innerHTML = '<div class="dlgwrap" onclick="if(event.target===this)closeDlg()">'
+    + '<div class="dlg" style="width:430px;max-width:95vw;">'
+    + '<div class="dt"><span>New ' + escAdm(cleanLabel) + '</span><span class="x" onclick="closeDlg()">&#10005;</span></div>'
+    + '<div style="padding:12px;font-size:11px;">'
+    + '<div style="margin-bottom:8px;color:#0A246A;">Parent: <b>' + escAdm((t && (t.name || t.kind)) || 'Active Unit') + '</b></div>'
+    + '<label style="display:block;margin-bottom:6px;">Name / Number:<input id="new-item-name" style="width:100%;padding:3px;border:1px solid #999;box-sizing:border-box;" autofocus></label>'
+    + '<label style="display:block;margin-bottom:8px;">Service / Description:<input id="new-item-desc" style="width:100%;padding:3px;border:1px solid #999;box-sizing:border-box;"></label>'
+    + '<div id="new-item-msg" style="font-size:11px;margin-bottom:6px;display:none;"></div>'
+    + '<div style="text-align:right;display:flex;gap:6px;justify-content:flex-end;">'
+    + '<button type="button" class="tbtn" onclick="submitNewItemProposal(\'' + cleanLabel.replace(/'/g, "\\'") + '\',\'' + String(unitId).replace(/'/g, "\\'") + '\')">Create (Stage)</button>'
+    + '<button type="button" class="tbtn" onclick="closeDlg()">Cancel</button>'
+    + '</div></div></div></div>';
+}
+function submitNewItemProposal(itemLabel, unitId){
+  var nm = (document.getElementById('new-item-name')||{}).value || '';
+  var ds = (document.getElementById('new-item-desc')||{}).value || '';
+  var mEl = document.getElementById('new-item-msg');
+  if (!nm.trim()) { if (mEl) { mEl.style.display='block'; mEl.style.color='#C00'; mEl.textContent='Name / Number wajib diisi.'; } return; }
+  fetch('/api/staging/propose', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      change_type: 'INSERT',
+      target_entity: itemLabel,
+      target_key_val: nm.trim(),
+      diff_summary: 'New ' + itemLabel + ': ' + nm.trim() + (ds ? ' (' + ds.trim() + ')' : '') + (unitId ? ' @ Unit ' + unitId : '')
+    })
+  }).then(function(r){ return r.json().then(function(d){ return {ok:r.ok,d:d}; }); })
+    .then(function(res){
+      if (mEl) {
+        mEl.style.display='block';
+        mEl.style.color = res.ok ? '#080' : '#C00';
+        mEl.textContent = res.ok ? ('Staged: ' + nm.trim() + ' (cek Admin > Staging Proposals)') : ((res.d && res.d.error) || 'Staging gagal (butuh hak Admin).');
+      }
+      if (res.ok) setTimeout(closeDlg, 900);
+    }).catch(function(e){ if (mEl) { mEl.style.display='block'; mEl.style.color='#C00'; mEl.textContent='Error: '+e.message; } });
+}
 function ctxRun(btn,key){
-  var name=btn.getAttribute('data-name'); hideCtx();
-  if(key==='a'){ toastMsg('SPI action: '+name+' — eksekusi menyusul'); }
-  else if(key==='n'){ toastMsg('New '+name+' — eksekusi menyusul'); }
-  else if(key==='r'){
+  var name=btn.getAttribute('data-name') || '';
+  var t=ctxTarget()||{kind:'',id:0,name:'',fk:'',fs:0};
+  hideCtx();
+  if(key==='n'){ openNewItemDialog(name, t); return; }
+  if(key==='r'){
     var kind=_kindForLabelJS(name);
     if(!kind){ toastMsg('Report belum tersedia: '+name); return; }
-    var t=ctxTarget()||{kind:'',name:''};
     openReportTab(kind, reportScopeFromCtx(t, kind), SPI_REPORTS[kind].label+' — '+t.name);
+    return;
   }
-  else { toastMsg('Report: '+name+' — eksekusi menyusul'); }
+  if(key==='a'){
+    var pk = PROPS_KIND_MAP[t.kind] || (t.kind && t.kind.indexOf('loop')>=0 ? 'loop' : (t.kind && t.kind.indexOf('cable')>=0 ? 'cable' : (t.kind && t.kind.indexOf('panel')>=0 ? 'panel' : 'tag')));
+    if(/Open Specification/i.test(name)){ openGrid('spec_plant', t.id ? 'tag_id='+t.id : '', 'Specification: '+t.name); }
+    else if(/Open Process Data/i.test(name)){ openGrid('process_plant', t.id ? 'tag_id='+t.id : '', 'Process Data: '+t.name); }
+    else if(/Generate a Process Data Sheet/i.test(name)){ openReportTab('process_data', reportScopeFromCtx(t, 'process_data'), 'Process Data — '+t.name); }
+    else if(/Open Calculation/i.test(name)){ openGrid('calc_plant', t.id ? 'tag_id='+t.id : '', 'Calculation: '+t.name); }
+    else if(/Open Calibration/i.test(name)){ openGrid('calib_plant', '', 'Calibration: '+t.name); }
+    else if(/Loop Drawing List|Enhanced Report Layouts|Open Archived Enhanced Reports/i.test(name)){ openGrid('drawings_plant', (t.kind && t.kind.indexOf('loop')>=0 && t.id) ? 'loop_id='+t.id : '', name.replace(/\.\.\.$/,'')+': '+t.name); }
+    else if(/Connection|I\/O Assignment|Cross Wiring|Patch Wiring|Cable Routing|Destination|Associate Panels/i.test(name)){ openGrid('cables_unit', '', name.replace(/\.\.\.$/,'')+': '+t.name); }
+    else if(/Define Filter/i.test(name)){ openFilterModal(t.fk || t.kind, t.name, t.fs || t.id); }
+    else if(/Associate Documents|Associate External CAD|Associate Loop Block/i.test(name)){ openWorkspaceTab('docs_'+t.id, 'Docs: '+t.name, '/grid?kind=tag_documents'+(t.id?'&tag_id='+t.id:''), 'k_doc', true); }
+    else if(/Rename Loop|Loop Note|Move Tag|Associate Categories|Apply All Profile|Device Panel Connection|Batch Symbol/i.test(name)){ openPropsItem(pk, t.id); }
+    else if(/SmartPlant Publish/i.test(name)){ openAdminModal('staging_pending'); }
+    else { openPropsItem(pk, t.id); }
+    return;
+  }
+  toastMsg('Report: '+name);
 }
 function _kindForLabelJS(label){
   var keys=Object.keys(SPI_REPORTS||{}), i;
