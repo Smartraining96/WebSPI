@@ -6237,7 +6237,7 @@ def api_admin_data():
             rows = q(f"SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER = '{DOMAIN}' AND TABLE_NAME = 'UDF_COMPONENT' AND COLUMN_NAME LIKE 'UDF!_%' ESCAPE '!' ORDER BY COLUMN_NAME")
             return jsonify({"title": f"UDF Component fields ({DOMAIN}.UDF_COMPONENT)", "headers": ["UDF Column"], "rows": rows or []})
         elif mode == "dom_naming":
-            rows = q("SELECT t.TAG_CONV_TYPE_ID, RTRIM(t.TAG_CONV_TYPE_NAME), NVL(RTRIM(t.TAG_CONV_TYPE_DESC), '-'), COUNT(s.TAG_CONV_PART_ID) FROM <DOMAIN>.TAG_CONVENTION_TYPE t LEFT JOIN <DOMAIN>.TAG_CONVENTION_STRUCTURE s ON t.TAG_CONV_TYPE_ID=s.TAG_CONV_TYPE_ID GROUP BY t.TAG_CONV_TYPE_ID, t.TAG_CONV_TYPE_NAME, t.TAG_CONV_TYPE_DESC ORDER BY t.TAG_CONV_TYPE_ID")
+            rows = q("SELECT t.TAG_CONV_TYPE_ID, RTRIM(t.TAG_CONV_TYPE_NAME), NVL(RTRIM(t.TAG_CONV_TYPE_DESC), '-'), COUNT(s.TAG_CONV_PART_ID) FROM <DOMAIN>.TAG_CONVENTION_TYPE t LEFT JOIN <DOMAIN>.TAG_CONVENTION_STRUCTURE s ON TO_CHAR(t.TAG_CONV_TYPE_ID)=TO_CHAR(s.TAG_CONV_TYPE_ID) GROUP BY t.TAG_CONV_TYPE_ID, t.TAG_CONV_TYPE_NAME, t.TAG_CONV_TYPE_DESC ORDER BY t.TAG_CONV_TYPE_ID")
             headers = ["Type ID", "Convention Name", "Description", "Parts"]
             return jsonify({"title": f"Naming Conventions ({DOMAIN}.TAG_CONVENTION_TYPE)", "headers": headers, "rows": rows or []})
         elif mode == "dom_wire_naming":
