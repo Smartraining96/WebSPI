@@ -2213,10 +2213,12 @@ def _tree_child_items_html(kind, unit, plant, item_id=None):
         return str(s or '').replace("'", "\'")
     def empty():
         return '<li class="tree-empty" style="padding:1px 18px;color:#888;font-style:italic;">(No items)</li>'
-    def item(iid, name, ekind=None, icon=ICONS['doc'], filt=True, nkind=None, label=None):
+    def item(iid, name, ekind=None, icon=ICONS['doc'], filt=True, nkind=None, label=None, tooltip=None):
         nm = esc(name)
         disp = label if label is not None else nm
         dattrs = f' data-kind="{nkind or ekind or kind}" data-id="{iid}" data-name="{nm}"'
+        if tooltip:
+            dattrs += f' title="{esc(str(tooltip))}"'
         if ekind:
             fbtn = f'<button class="tree-filter-btn{" active-filter" if filt and _has_filter(kind, U) else ""}" title="Filter {nm}" onclick="event.stopPropagation();openFilterModal(\'{ekind}\', \'{nm}\', \'{iid}\')">&#9661;</button>' if filt else ''
             return (f'<li><div class="tree-row"><span class="toggle" onclick="event.stopPropagation();toggleItemNode(this, \'{ekind}\', \'{scope}\', \'{iid}\')">&#9656;</span>'
@@ -2363,7 +2365,7 @@ def _tree_child_items_html(kind, unit, plant, item_id=None):
                 disp = f"{tnum} [{sig}] / [{pol}]"
             else:
                 disp = tnum
-            _out.append(item(tid, tnum, None, ICONS['terminal'], label=disp))
+            _out.append(item(tid, tnum, None, ICONS['terminal'], label=disp, tooltip=(f"Terminal {tnum}\nSignal: {sig or '-'}\nPolarity: {pol or '-'}")))
         return "\n".join(_out) or empty()
     if kind == 'channel_terms':
         _cid = _iid(item_id)
@@ -2377,7 +2379,7 @@ def _tree_child_items_html(kind, unit, plant, item_id=None):
                 disp = f"{tnum} [{sig}] / [{pol}]"
             else:
                 disp = tnum
-            _out.append(item(tid, tnum, None, ICONS['terminal'], label=disp))
+            _out.append(item(tid, tnum, None, ICONS['terminal'], label=disp, tooltip=(f"Terminal {tnum}\nSignal: {sig or '-'}\nPolarity: {pol or '-'}")))
         # locked document attached to the channel = CONTROL_SYSTEM_TAG in OBJECT_REGISTRY
         _dc = rows(f"SELECT o.OBJECT_INTERNAL_ID1, RTRIM(o.OBJECT_NAME1) FROM <DOMAIN>.OBJECT_REGISTRY o "
                    f"WHERE o.ENTITY_NAME='CONTROL_SYSTEM_TAG' AND o.PARENT_OBJECT_ID IN ("
