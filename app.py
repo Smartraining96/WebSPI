@@ -9880,19 +9880,78 @@ function closeWorkspace(){
 function clearUnit(){ var f=document.createElement('form'); f.method='post'; f.action='/unit/clear';
   document.body.appendChild(f); f.submit(); }
 
-var currentGridTarget = 'workspace';
+var currentGridTarget = 'window';
+function openSpiWindow(id, title, url, icon){
+  var main = document.getElementById('main');
+  if (!main) return;
+  if (getComputedStyle(main).position === 'static') main.style.position = 'relative';
+  var win = document.getElementById('spi-mdi-win');
+  if (!win) {
+    win = document.createElement('div');
+    win.id = 'spi-mdi-win';
+    win.className = 'dlg';
+    win.style.cssText = 'position:absolute;top:12px;left:16px;width:calc(100% - 32px);height:calc(100% - 24px);min-width:420px;min-height:260px;display:flex;flex-direction:column;resize:both;overflow:hidden;z-index:50;';
+    win.innerHTML = '<div class="dt" onmousedown="startSpiWinDrag(event)" ondblclick="toggleSpiWinMax()">'
+      + '<span id="spi-win-title"></span>'
+      + '<span style="display:flex;gap:6px;align-items:center;">'
+      + '<span class="x" onclick="toggleSpiWinMax()" title="Maximize / Restore">&#9723;</span>'
+      + '<span class="x" onclick="closeSpiWindow()" title="Close">&#10005;</span>'
+      + '</span></div>'
+      + '<div id="spi-win-body" style="flex:1;overflow:auto;display:flex;flex-direction:column;background:#fff;">Loading...</div>';
+    main.appendChild(win);
+  }
+  var tEl = document.getElementById('spi-win-title');
+  if (tEl) tEl.textContent = title || 'SPI Window';
+  var body = document.getElementById('spi-win-body');
+  if (body) {
+    body.innerHTML = '<div style="padding:16px;color:#666;">Loading ' + escAdm(title || '') + '...</div>';
+    fetch(url).then(function(r){ return r.text(); }).then(function(html){
+      body.innerHTML = html;
+      setTab(title);
+      msg(title);
+    }).catch(function(e){
+      body.innerHTML = '<div style="padding:12px;color:#C00;">Error loading window: ' + escAdm(e.message) + '</div>';
+    });
+  }
+}
+function closeSpiWindow(){
+  var win = document.getElementById('spi-mdi-win');
+  if (win) win.remove();
+  msg('Ready');
+}
+function toggleSpiWinMax(){
+  var win = document.getElementById('spi-mdi-win');
+  if (!win) return;
+  if (win.dataset.max === '1') {
+    win.style.top='12px'; win.style.left='16px'; win.style.width='calc(100% - 32px)'; win.style.height='calc(100% - 24px)';
+    win.dataset.max = '0';
+  } else {
+    win.style.top='0px'; win.style.left='0px'; win.style.width='100%'; win.style.height='100%';
+    win.dataset.max = '1';
+  }
+}
+function startSpiWinDrag(e){
+  if (e.target && e.target.classList && e.target.classList.contains('x')) return;
+  var win = document.getElementById('spi-mdi-win');
+  if (!win || win.dataset.max === '1') return;
+  var sx = e.clientX, sy = e.clientY, ol = win.offsetLeft, ot = win.offsetTop;
+  function mv(ev){ win.style.left = Math.max(0, ol + ev.clientX - sx) + 'px'; win.style.top = Math.max(0, ot + ev.clientY - sy) + 'px'; }
+  function up(){ document.removeEventListener('mousemove', mv); document.removeEventListener('mouseup', up); }
+  document.addEventListener('mousemove', mv);
+  document.addEventListener('mouseup', up);
+}
 function openGrid(kind, extra, customTitle, target){
-  target = target || 'workspace';
+  target = target || 'window';
   currentGridTarget = target;
   var meta = KIND_META[kind] || { title: kind, icon: 'k_ede' };
   var title = customTitle || meta.title;
   var u = '/grid?kind=' + kind + (extra ? '&' + extra : '');
   var tabId = kind + (extra ? '_' + extra.replace(/[^a-zA-Z0-9]/g, '_') : '');
-  openWorkspaceTab(tabId, title, u, meta.icon, true);
+  openSpiWindow(tabId, title, u, meta.icon);
 }
 function activeGridCtx(){
-  var ws = document.querySelector('#main #gridctx');
-  if (ws) return { el: ws, target: 'workspace' };
+  var ws = document.querySelector('#spi-win-body #gridctx, #main #gridctx');
+  if (ws) return { el: ws, target: 'window' };
   return null;
 }
 
