@@ -11029,7 +11029,8 @@ function openNewItemDialog(itemLabel, t){
   if (/^(Area|Unit)$/i.test(cleanLabel)) { openAdminModal('dom_hierarchy'); return; }
   var slot = document.getElementById('dlgslot');
   if (!slot) return;
-  var unitId = (window._curUnitId || (t && t.fs) || '');
+  window._newItemLabel = cleanLabel;
+  window._newItemUnitId = (window._curUnitId || (t && t.fs) || '');
   slot.innerHTML = '<div class="dlgwrap" onclick="if(event.target===this)closeDlg()">'
     + '<div class="dlg" style="width:430px;max-width:95vw;">'
     + '<div class="dt"><span>New ' + escAdm(cleanLabel) + '</span><span class="x" onclick="closeDlg()">&#10005;</span></div>'
@@ -11039,11 +11040,13 @@ function openNewItemDialog(itemLabel, t){
     + '<label style="display:block;margin-bottom:8px;">Service / Description:<input id="new-item-desc" style="width:100%;padding:3px;border:1px solid #999;box-sizing:border-box;"></label>'
     + '<div id="new-item-msg" style="font-size:11px;margin-bottom:6px;display:none;"></div>'
     + '<div style="text-align:right;display:flex;gap:6px;justify-content:flex-end;">'
-    + '<button type="button" class="tbtn" onclick="submitNewItemProposal(\'' + cleanLabel.replace(/'/g, "\\'") + '\',\'' + String(unitId).replace(/'/g, "\\'") + '\')">Create (Stage)</button>'
+    + '<button type="button" class="tbtn" onclick="submitNewItemProposal()">Create (Stage)</button>'
     + '<button type="button" class="tbtn" onclick="closeDlg()">Cancel</button>'
     + '</div></div></div></div>';
 }
-function submitNewItemProposal(itemLabel, unitId){
+function submitNewItemProposal(){
+  var itemLabel = window._newItemLabel || 'Item';
+  var unitId = window._newItemUnitId || '';
   var nm = (document.getElementById('new-item-name')||{}).value || '';
   var ds = (document.getElementById('new-item-desc')||{}).value || '';
   var mEl = document.getElementById('new-item-msg');
