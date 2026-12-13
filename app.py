@@ -10966,7 +10966,7 @@ function reportScopeFromCtx(t, kind){
   return {filters:[{f:f,op:'eq',v:[v]}],mode:'all'};
 }
 function openNewItemDialog(itemLabel, t){
-  var cleanLabel = String(itemLabel || 'Item').replace(/\.\.\.$/, '');
+  var cleanLabel = String(itemLabel || 'Item').replace(/\\.\\.\\.$/, '');
   if (/^(Area|Unit)$/i.test(cleanLabel)) { openAdminModal('dom_hierarchy'); return; }
   var slot = document.getElementById('dlgslot');
   if (!slot) return;
@@ -11026,8 +11026,8 @@ function ctxRun(btn,key){
     else if(/Generate a Process Data Sheet/i.test(name)){ openReportTab('process_data', reportScopeFromCtx(t, 'process_data'), 'Process Data — '+t.name); }
     else if(/Open Calculation/i.test(name)){ openGrid('calc_plant', t.id ? 'tag_id='+t.id : '', 'Calculation: '+t.name); }
     else if(/Open Calibration/i.test(name)){ openGrid('calib_plant', '', 'Calibration: '+t.name); }
-    else if(/Loop Drawing List|Enhanced Report Layouts|Open Archived Enhanced Reports/i.test(name)){ openGrid('drawings_plant', (t.kind && t.kind.indexOf('loop')>=0 && t.id) ? 'loop_id='+t.id : '', name.replace(/\.\.\.$/,'')+': '+t.name); }
-    else if(/Connection|I\/O Assignment|Cross Wiring|Patch Wiring|Cable Routing|Destination|Associate Panels/i.test(name)){ openGrid('cables_unit', '', name.replace(/\.\.\.$/,'')+': '+t.name); }
+    else if(/Loop Drawing List|Enhanced Report Layouts|Open Archived Enhanced Reports/i.test(name)){ openGrid('drawings_plant', (t.kind && t.kind.indexOf('loop')>=0 && t.id) ? 'loop_id='+t.id : '', name.replace(/\\.\\.\\.$/,'')+': '+t.name); }
+    else if(/Connection|I\/O Assignment|Cross Wiring|Patch Wiring|Cable Routing|Destination|Associate Panels/i.test(name)){ openGrid('cables_unit', '', name.replace(/\\.\\.\\.$/,'')+': '+t.name); }
     else if(/Define Filter/i.test(name)){ openFilterModal(t.fk || t.kind, t.name, t.fs || t.id); }
     else if(/Associate Documents|Associate External CAD|Associate Loop Block/i.test(name)){ openWorkspaceTab('docs_'+t.id, 'Docs: '+t.name, '/grid?kind=tag_documents'+(t.id?'&tag_id='+t.id:''), 'k_doc', true); }
     else if(/Rename Loop|Loop Note|Move Tag|Associate Categories|Apply All Profile|Device Panel Connection|Batch Symbol/i.test(name)){ openPropsItem(pk, t.id); }
