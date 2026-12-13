@@ -6240,6 +6240,26 @@ def api_admin_data():
             rows = q("SELECT PROJ_NAME, NVL(TAG_CONV_FLG, '-'), NVL(WIRE_TAG_FLG, '-'), NVL(LOOP_CONV_FLG, '-'), NVL(LINE_CONV_FLG, '-') FROM <DOMAIN>.PROJECT_INFO WHERE ROWNUM <= 20")
             headers = ["Domain", "Tag Convention", "Wire Tag Convention", "Loop Convention", "Line Convention"]
             return jsonify({"title": f"Naming Conventions ({DOMAIN}.PROJECT_INFO)", "headers": headers, "rows": rows or []})
+        elif mode == "dom_wire_naming":
+            rows = q("SELECT PROJ_NAME, NVL(WIRE_TAG_FLG, '-'), NVL(CABLE_CONV_FLG, '-') FROM <DOMAIN>.PROJECT_INFO WHERE ROWNUM <= 20")
+            headers = ["Domain", "Wire Tag Convention", "Cable Convention"]
+            return jsonify({"title": f"Wire End Naming Conventions ({DOMAIN}.PROJECT_INFO)", "headers": headers, "rows": rows or []})
+        elif mode == "dom_assign_groups":
+            rows = q(f"SELECT u.USER_ID, u.IN_USER_NAME, NVL(g.USER_GROUP_NAME, '-'), NVL(pu.PROJECT_ADMIN_FLG, 'N') FROM <DOMAIN>.INTOOLS_USER u LEFT JOIN <DOMAIN>.PROJECT_USER pu ON u.USER_ID=pu.USER_ID LEFT JOIN <DOMAIN>.USER_GROUP g ON pu.GROUP_ID=g.GROUP_ID ORDER BY u.IN_USER_NAME")
+            headers = ["User ID", "SPI Username", "Assigned Group", "Domain Admin"]
+            return jsonify({"title": f"Assign Users to Groups ({DOMAIN})", "headers": headers, "rows": rows or []})
+        elif mode == "dom_preferences":
+            rows = q("SELECT PROJ_NAME, NVL(ACTIV_TRACK_FLG, '-'), NVL(REVISION_FLG, '-'), NVL(CONTRACT_FLG, '-'), NVL(PROJ_TYPE_FLG, '-') FROM <DOMAIN>.PROJECT_INFO WHERE ROWNUM <= 20")
+            headers = ["Domain", "Activity Tracking", "Revision Mode", "Contract Flag", "Project Type"]
+            return jsonify({"title": f"Preferences Management ({DOMAIN}.PROJECT_INFO)", "headers": headers, "rows": rows or []})
+        elif mode == "dom_security":
+            rows = q("SELECT GROUP_ID, USER_GROUP_NAME, NVL(GROUP_LEVEL, ''), NVL(DEF_GRP_FLG, '-') FROM <DOMAIN>.USER_GROUP ORDER BY GROUP_ID")
+            headers = ["Group ID", "Group Name", "Security Level", "Default"]
+            return jsonify({"title": f"Security Options ({DOMAIN}.USER_GROUP)", "headers": headers, "rows": rows or []})
+        elif mode == "dom_panel_levels":
+            rows = q("SELECT PANEL_LOC_ID, RTRIM(PANEL_LOC_NAME), NVL(RTRIM(PANEL_LOC_DESC), '-') FROM <DOMAIN>.PANEL_LOCATION ORDER BY PANEL_LOC_NAME")
+            headers = ["Location ID", "Panel Location", "Description"]
+            return jsonify({"title": f"Panel Location Levels ({DOMAIN}.PANEL_LOCATION)", "headers": headers, "rows": rows or []})
         elif mode == "dom_audit":
             # DATE_TIME is CHAR (pre-formatted), not DATE — never TO_CHAR it.
             rows = q("SELECT RTRIM(TABLE_NAME), RTRIM(COL_NAME), NVL(OLD_VALUE, '-'), NVL(NEW_VALUE, '-'), NVL(USER_NAME, '-'), RTRIM(DATE_TIME) FROM <DOMAIN>.CHANGES_LOG ORDER BY DATE_TIME DESC, SEQ_NUM DESC")
@@ -7664,11 +7684,16 @@ function renderMermaidNodes(root){
     <div onclick="openAdminModal('dom_definition')">Domain Definition...</div>
     <div onclick="openAdminModal('dom_users')">Domain Administrator...</div>
     <div onclick="openAdminModal('dom_groups')">Group...</div>
+    <div onclick="openAdminModal('dom_assign_groups')">Assign Users to Groups...</div>
     <div onclick="openAdminModal('dom_access')">Access Rights...</div>
     <div onclick="openAdminModal('dom_hierarchy')">Plant Hierarchy...</div>
     <div onclick="openAdminModal('dom_udt')">User-Defined Tables (UDT)...</div>
     <div onclick="openAdminModal('dom_udf')">User-Defined Fields (UDF)...</div>
     <div onclick="openAdminModal('dom_naming')">Naming Conventions...</div>
+    <div onclick="openAdminModal('dom_wire_naming')">Wire End Naming Conventions...</div>
+    <div onclick="openAdminModal('dom_preferences')">Preferences Management...</div>
+    <div onclick="openAdminModal('dom_security')">Security Options...</div>
+    <div onclick="openAdminModal('dom_panel_levels')">Panel Location Levels...</div>
     <div onclick="openAdminModal('dom_audit')">Audit Trail</div>
     <div onclick="openAdminModal('staging_pending')">Staging Proposals</div>
     <div onclick="openAdminModal('staging_audit')">Staging &amp; Audit Log</div>
@@ -7684,18 +7709,20 @@ function renderMermaidNodes(root){
     <div onclick="location.href='/logout'">Log Out</div>
   </div></div>
   <div class="menuitem">Modules<div class="dd">
-      <div onclick="openGrid('ede')">{{ ic('ede') }}Engineering Data Editor (EDE)</div>
-      <div onclick="openGrid('tags')">{{ ic('index') }}Instrument Index (EDE)</div>
-      <div onclick="openGrid('spec_plant')">{{ ic('spec') }}Specification</div>
-      <div onclick="openGrid('cables_unit')">{{ ic('wiring') }}Wiring</div>
-      <div onclick="openGrid('process_plant')">{{ ic('process') }}Process Data</div>
       <div onclick="openGrid('calc_plant')">{{ ic('calc') }}Calculation</div>
-      <div onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Drawings</div>
-      <div onclick="openGrid('hookups_plant')">{{ ic('hookup') }}Hook-Ups</div>
-      <div onclick="openGrid('binder_plant')">{{ ic('binder') }}Document Binder</div>
       <div onclick="openGrid('calib_plant')">{{ ic('calib') }}Calibration</div>
+      <div onclick="openGrid('ddp_plant')">{{ ic('ddp') }}Dimensional Data</div>
+      <div onclick="openGrid('hookups_plant')">{{ ic('hookup') }}Hook-Ups</div>
+      <div onclick="openGrid('tags')">{{ ic('index') }}Instrument Index</div>
+      <div onclick="openGrid('spec_plant')">{{ ic('spec') }}Specifications</div>
+      <div onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Drawings</div>
       <div onclick="openGrid('maint_plant')">{{ ic('maint') }}Maintenance</div>
-      <div onclick="openGrid('ddp_plant')">{{ ic('ddp') }}DDP</div>
+      <div onclick="openGrid('process_plant')">{{ ic('process') }}Process Data</div>
+      <div onclick="openGrid('binder_plant')">{{ ic('binder') }}Document Binder</div>
+      <div onclick="openGrid('cables_unit')">{{ ic('wiring') }}Wiring</div>
+      <div class="ddsep"></div>
+      <div onclick="openGrid('ede')">{{ ic('ede') }}EDE Manager</div>
+      <div onclick="openGrid('tags')">{{ ic('index') }}Browser</div>
     </div></div>
     <div class="menuitem">SmartAI<div class="dd">
       <div onclick="tgChat(true)">&#129302; AI Chat Assistant</div>
@@ -7725,20 +7752,23 @@ function renderMermaidNodes(root){
   <button class="tbtn" onclick="closeWorkspace()" title="Clear Workspace">{{ ic('close') }}Close</button>
   <button class="tbtn" onclick="clearUnit()">{{ ic('open_lower') }}Open lowe...</button>
   <div class="sep"></div>
-  <button class="tbtn" onclick="openGrid('calc_plant')">{{ ic('calc') }}Calculation</button>
-  <button class="tbtn" onclick="openGrid('calib_plant')">{{ ic('calib') }}Calibration</button>
-  <button class="tbtn" onclick="openGrid('ddp_plant')">{{ ic('ddp') }}DDP</button>
-  <button class="tbtn" onclick="openGrid('hookups_plant')">{{ ic('hookup') }}Hook-Ups</button>
-  <button class="tbtn" onclick="openGrid('tags')">{{ ic('index') }}Index</button>
   <button class="tbtn" onclick="openGrid('ede')">{{ ic('ede') }}EDE</button>
+  <button class="tbtn" onclick="openGrid('tags')">{{ ic('index') }}Index</button>
   <button class="tbtn" onclick="openGrid('spec_plant')">{{ ic('spec') }}Specificati...</button>
-  <button class="tbtn" onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Dwgs</button>
-  <button class="tbtn" onclick="openGrid('maint_plant')">{{ ic('maint') }}Maintenance</button>
-  <button class="tbtn" onclick="openGrid('process_plant')">{{ ic('process') }}Process Da...</button>
-  <button class="tbtn" onclick="openGrid('binder_plant')">{{ ic('binder') }}Document ...</button>
   <button class="tbtn" onclick="openGrid('cables_unit')">{{ ic('wiring') }}Wiring</button>
+  <button class="tbtn" onclick="openGrid('process_plant')">{{ ic('process') }}Process D...</button>
+  <button class="tbtn" onclick="openGrid('calc_plant')">{{ ic('calc') }}Calculation</button>
+  <button class="tbtn" onclick="openGrid('drawings_plant')">{{ ic('loop') }}Loop Dwgs</button>
+  <button class="tbtn" onclick="openGrid('hookups_plant')">{{ ic('hookup') }}Hook-Ups</button>
+  <button class="tbtn" onclick="openGrid('calib_plant')">{{ ic('calib') }}Calibration</button>
+  <button class="tbtn" onclick="openGrid('maint_plant')">{{ ic('maint') }}Maintenan...</button>
+  <button class="tbtn" onclick="openGrid('ddp_plant')">{{ ic('ddp') }}DDP</button>
+  <button class="tbtn" onclick="openGrid('binder_plant')">{{ ic('binder') }}Document...</button>
   <div class="sep"></div>
   <button class="tbtn" onclick="msg('SmartAI web mirror - SSOT CLIENT/LNG')">{{ ic('help') }}Help</button>
+  <div style="margin-left:auto;display:flex;align-items:center;gap:4px;">
+    <input id="tb-search" placeholder="Search" onkeydown="if(event.key==='Enter'){var q=this.value.trim();if(q)openGrid('tags','f='+encodeURIComponent('Tag Number|contains|'+q),'Search: '+q);}" style="height:20px;width:150px;padding:1px 6px;border:1px solid #7F9DB9;font-size:11px;background:#fff;">
+  </div>
 </div>
 
 <div id="mobile-backdrop" class="mobile-backdrop" onclick="closeMobileDrawers()"></div>
@@ -7783,11 +7813,16 @@ function renderMermaidNodes(root){
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_definition')">Domain Definition...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_users')">Domain Administrator...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_groups')">Group...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_assign_groups')">Assign Users to Groups...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_access')">Access Rights...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_hierarchy')">Plant Hierarchy...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udt')">User-Defined Tables (UDT)...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_udf')">User-Defined Fields (UDF)...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_naming')">Naming Conventions...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_wire_naming')">Wire End Naming Conventions...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_preferences')">Preferences Management...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_security')">Security Options...</div>
+      <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_panel_levels')">Panel Location Levels...</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('dom_audit')">Audit Trail</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('staging_pending')">Staging Proposals</div>
       <div class="mob-item" onclick="tgMobileMainMenu(false);openAdminModal('staging_audit')">Staging &amp; Audit Log</div>
