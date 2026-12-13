@@ -6237,13 +6237,13 @@ def api_admin_data():
             rows = q(f"SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER = '{DOMAIN}' AND TABLE_NAME = 'UDF_COMPONENT' AND COLUMN_NAME LIKE 'UDF!_%' ESCAPE '!' ORDER BY COLUMN_NAME")
             return jsonify({"title": f"UDF Component fields ({DOMAIN}.UDF_COMPONENT)", "headers": ["UDF Column"], "rows": rows or []})
         elif mode == "dom_naming":
-            rows = q("SELECT PROJ_NAME, NVL(TAG_CONV_FLG, '-'), NVL(WIRE_TAG_FLG, '-'), NVL(LOOP_CONV_FLG, '-'), NVL(LINE_CONV_FLG, '-') FROM <DOMAIN>.PROJECT_INFO WHERE ROWNUM <= 20")
-            headers = ["Domain", "Tag Convention", "Wire Tag Convention", "Loop Convention", "Line Convention"]
-            return jsonify({"title": f"Naming Conventions ({DOMAIN}.PROJECT_INFO)", "headers": headers, "rows": rows or []})
+            rows = q("SELECT t.TAG_CONV_TYPE_ID, RTRIM(t.TAG_CONV_TYPE_NAME), NVL(RTRIM(t.TAG_CONV_TYPE_DESC), '-'), COUNT(s.TAG_CONV_PART_ID) FROM <DOMAIN>.TAG_CONVENTION_TYPE t LEFT JOIN <DOMAIN>.TAG_CONVENTION_STRUCTURE s ON t.TAG_CONV_TYPE_ID=s.TAG_CONV_TYPE_ID GROUP BY t.TAG_CONV_TYPE_ID, t.TAG_CONV_TYPE_NAME, t.TAG_CONV_TYPE_DESC ORDER BY t.TAG_CONV_TYPE_ID")
+            headers = ["Type ID", "Convention Name", "Description", "Parts"]
+            return jsonify({"title": f"Naming Conventions ({DOMAIN}.TAG_CONVENTION_TYPE)", "headers": headers, "rows": rows or []})
         elif mode == "dom_wire_naming":
-            rows = q("SELECT PROJ_NAME, NVL(WIRE_TAG_FLG, '-'), NVL(CABLE_CONV_FLG, '-') FROM <DOMAIN>.PROJECT_INFO WHERE ROWNUM <= 20")
-            headers = ["Domain", "Wire Tag Convention", "Cable Convention"]
-            return jsonify({"title": f"Wire End Naming Conventions ({DOMAIN}.PROJECT_INFO)", "headers": headers, "rows": rows or []})
+            rows = q("SELECT WIRE_LABEL_CONV_ID, RTRIM(WIRE_LABEL_CONV_NAME), NVL(RTRIM(WIRE_LABEL_CONV_DESC), '-'), NVL(TRIM_FLG, '-'), NVL(RTRIM(USER_NAME), '-') FROM <DOMAIN>.WIRE_LABEL_CONVENTION ORDER BY WIRE_LABEL_CONV_ID")
+            headers = ["Conv ID", "Wire Label Convention", "Description", "Trim", "User"]
+            return jsonify({"title": f"Wire End Naming Conventions ({DOMAIN}.WIRE_LABEL_CONVENTION)", "headers": headers, "rows": rows or []})
         elif mode == "dom_assign_groups":
             rows = q(f"SELECT u.USER_ID, u.IN_USER_NAME, NVL(g.USER_GROUP_NAME, '-'), NVL(pu.PROJECT_ADMIN_FLG, 'N') FROM <DOMAIN>.INTOOLS_USER u LEFT JOIN <DOMAIN>.PROJECT_USER pu ON u.USER_ID=pu.USER_ID LEFT JOIN <DOMAIN>.USER_GROUP g ON pu.GROUP_ID=g.GROUP_ID ORDER BY u.IN_USER_NAME")
             headers = ["User ID", "SPI Username", "Assigned Group", "Domain Admin"]
@@ -8016,10 +8016,21 @@ function renderMermaidNodes(root){
   <div id="stmsg">Ready</div>
   <div>{{ info.path }}</div>
   <div>{{ user }} &middot; {{ 'write' if admin else 'read-only' }}</div>
+  <div id="sb-clock" style="min-width:115px;text-align:right;font-weight:normal;color:#000;"></div>
 </div>
 
 <script>
 function msg(t){ document.getElementById('stmsg').textContent = t; }
+(function updateSbClock(){
+  var el = document.getElementById('sb-clock');
+  if (el) {
+    var d = new Date(), p = function(n){ return (n<10?'0':'')+n; };
+    var h = d.getHours(), ap = h >= 12 ? 'pm' : 'am';
+    h = h % 12; if (h === 0) h = 12;
+    el.textContent = p(d.getDate())+'/'+p(d.getMonth()+1)+'/'+d.getFullYear()+' '+p(h)+':'+p(d.getMinutes())+' '+ap;
+  }
+  setTimeout(updateSbClock, 30000);
+})();
 function printActiveWorkspace(){
   msg('Printing active workspace...');
   window.print();
@@ -11024,6 +11035,14 @@ GRID_HTML = """<div id="gridctx" data-kind="{{ kind }}" data-unit="{{ unit }}" d
   {% for a in applied %}<span style="background:#FFD485;border:1px solid #C28B23;padding:0 4px">
     {{ a[0] }} {{ a[1] }} {{ a[2] }}</span>{% endfor %}
   {% if applied %}<button class="tbtn" onclick="clearActiveFilter()">Clear</button>{% endif %}
+  {% if kind == 'calc_plant' %}
+  <div class="sep"></div>
+  <button class="tbtn" onclick="openGrid('calc_plant','f='+encodeURIComponent('Instrument Type|contains|FLOW'))">Flowmeter</button>
+  <button class="tbtn" onclick="openGrid('calc_plant','f='+encodeURIComponent('Instrument Type|contains|TEMP'))">Thermowell</button>
+  <button class="tbtn" onclick="openGrid('calc_plant','f='+encodeURIComponent('Instrument Type|contains|CONTROL VALVE'))">Contr. Valve</button>
+  <button class="tbtn" onclick="openGrid('calc_plant','f='+encodeURIComponent('Instrument Type|contains|RELIEF'))">Relief Valve</button>
+  <button class="tbtn" onclick="openGrid('calc_plant')">All</button>
+  {% endif %}
   <span style="margin-left:auto;color:#666">double-click a row to open properties</span>
 </div>
 {% if err %}<div style="background:#FCE8E6;border:1px solid #C5221F;color:#C5221F;padding:4px 8px;margin:4px;">{{ err }}</div>{% endif %}
