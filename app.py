@@ -6237,11 +6237,11 @@ def api_admin_data():
             rows = q(f"SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE OWNER = '{DOMAIN}' AND TABLE_NAME = 'UDF_COMPONENT' AND COLUMN_NAME LIKE 'UDF!_%' ESCAPE '!' ORDER BY COLUMN_NAME")
             return jsonify({"title": f"UDF Component fields ({DOMAIN}.UDF_COMPONENT)", "headers": ["UDF Column"], "rows": rows or []})
         elif mode == "dom_naming":
-            rows = q("SELECT t.TAG_CONV_TYPE_ID, RTRIM(t.TAG_CONV_TYPE_NAME), NVL(RTRIM(t.TAG_CONV_TYPE_DESC), '-'), COUNT(s.TAG_CONV_PART_ID) FROM <DOMAIN>.TAG_CONVENTION_TYPE t LEFT JOIN <DOMAIN>.TAG_CONVENTION_STRUCTURE s ON TO_CHAR(t.TAG_CONV_TYPE_ID)=TO_CHAR(s.TAG_CONV_TYPE_ID) GROUP BY t.TAG_CONV_TYPE_ID, t.TAG_CONV_TYPE_NAME, t.TAG_CONV_TYPE_DESC ORDER BY t.TAG_CONV_TYPE_ID")
-            headers = ["Type ID", "Convention Name", "Description", "Parts"]
+            rows = q("SELECT TAG_CONV_TYPE_ID, RTRIM(TAG_CONV_TYPE_NAME), NVL(RTRIM(TAG_CONV_TYPE_DESC), '-') FROM <DOMAIN>.TAG_CONVENTION_TYPE ORDER BY TAG_CONV_TYPE_ID")
+            headers = ["Type ID", "Convention Name", "Description"]
             return jsonify({"title": f"Naming Conventions ({DOMAIN}.TAG_CONVENTION_TYPE)", "headers": headers, "rows": rows or []})
         elif mode == "dom_wire_naming":
-            rows = q("SELECT WIRE_LABEL_CONV_ID, RTRIM(WIRE_LABEL_CONV_NAME), NVL(RTRIM(WIRE_LABEL_CONV_DESC), '-'), NVL(TRIM_FLG, '-'), NVL(RTRIM(USER_NAME), '-') FROM <DOMAIN>.WIRE_LABEL_CONVENTION ORDER BY WIRE_LABEL_CONV_ID")
+            rows = q("SELECT WIRE_LABEL_CONV_ID, RTRIM(WIRE_LABEL_CONV_NAME), NVL(RTRIM(WIRE_LABEL_CONV_DESC), '-'), NVL(TO_CHAR(TRIM_FLG), '-'), NVL(RTRIM(USER_NAME), '-') FROM <DOMAIN>.WIRE_LABEL_CONVENTION ORDER BY WIRE_LABEL_CONV_ID")
             headers = ["Conv ID", "Wire Label Convention", "Description", "Trim", "User"]
             return jsonify({"title": f"Wire End Naming Conventions ({DOMAIN}.WIRE_LABEL_CONVENTION)", "headers": headers, "rows": rows or []})
         elif mode == "dom_assign_groups":
